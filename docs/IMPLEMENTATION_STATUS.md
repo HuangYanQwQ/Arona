@@ -108,3 +108,33 @@
 - 区分 `LOCAL_MOCK_PASS`、`LIVE_MODEL_PASS`、`DOCKER_BUILD_PASS`、`PLATFORM_E2E_PASS`；不得用 mock 通过推导真实平台通过。
 - 任何真实 token/flag/secret 不入本文件或 git；只记录 hash/脱敏状态。
 - 全部 24 项均有当前状态权威证据后，Lead 才能调用 goal `complete`。
+
+## 8. 集成里程碑更新（2026-12-25 17:05，宿主终端）
+
+> 本节取代 §1/§4 中较早的“未实现”状态；下列命令均在 `/home/cyber/tools/Arona` 实际执行。
+
+### 8.1 已合并的本地代码与测试证据（`LOCAL_MOCK_PASS`）
+
+- **TS 静态检查**：`npx tsc -p tsconfig.json --noEmit` → exit 0。
+- **TS 测试**：`npx vitest run` → **22 files / 203 tests passed**（2026-12-25 17:07，commit `7581ea1` 后加测试改动）。
+  - `tests/unit/`：config/redact/db/normalize/budgets（核心）+ artifacts/evidence-service/fs-tools/exec-runner/tools/cli（Worker A 69）+ provider/session-factory/prompts（Worker B 19）+ cli-run-integration（真实 `src/index.ts run` 对 mock OpenAI + mock benchmark + 自建 lab + fake exec）。
+  - `tests/mock/`：benchmark-client 30 + scheduler 12（Worker C）+ commander 10/concurrency 1/e2e 1/mock-e2e 1（Worker B）。
+  - `tests/integration/`：submission 27（Worker C）。
+- **CLI 冒烟**：`node dist/index.js version` → `arona 0.1.0 / pi 1.11.0 / node v22.22.1`；`node dist/index.js doctor` → 逐项 SET/MISSING/INVALID（不回显值），缺 `BENCHMARK_*`/`LLM_MODEL` 时 exit 1。
+- **mock-e2e**：`ARONA_MOCK_EXEC=1 node dist/index.js mock-e2e` → exit 0；`ok:true`，run completed，`flagsAccepted=1`，evidence 2，verifier job done，9 次模型请求（`reasoning_effort=max`、13 tools、无 builtin 泄漏、auth 头脱敏），start/close 各 1，submission accepted，hygiene logsRedacted/authHeadersRedacted 均 true。
+- **CLI run 集成**：`tests/unit/cli-run-integration.test.ts` 通过：真实 `src/index.ts run` 驱动真实 Worker B agent + Worker A 工具 + Worker C gate/scheduler/report，完成 1 个 accepted flag，输出无 token/key/flag/Bearer 泄漏，report 写入 `runs/`。
+- **secret-scan**：`bash scripts/secret-scan.sh --include-history` → PASS（105 files, 0 findings）；负向测试（真实形态 token 文本）exit 1 且不回显值。
+- **脚本语法**：`bash -n scripts/*.sh` 全部通过；CI/release YAML 用 `yaml` 2.9.0 解析通过。
+- **Worker A 独立复核**：69 tests；跨层 mergecheck（B agent + A 工具 + C gate）tsc 0、mock-e2e 与 `run` 均 exit 0。
+- **Worker B 独立复核**：7 files / 32 tests；合并布局 `mock-e2e` 与 `run` exit 0。
+- **Worker C 独立复核**：3 files / 69 tests。
+- **Worker F**：11 个 Pi skills 经 `loadSkillsFromDir` 实测 11 loaded / 0 diagnostics；`docs/TOOLS.md` 已写。
+- **Worker G**：README/CHANGELOG/LICENSE/CONTRIBUTING/SECURITY/TESTING/RELEASE + CI/release workflows + build/test/release/secret-scan/image-check 脚本；README 相对链接 47 个 0 broken。
+
+### 8.2 进行中/未完成
+
+- **Worker D（Rust arona-exec）**：源码在写（`crates/arona-exec/src/{protocol,capture,exec,sys,main}.rs` + `tests/integration.sh`），尚未合并到主仓；待合并后运行 `cargo test --locked`、`clippy -D warnings`、release build 与 root 容器集成测试。
+- **Worker E（Dockerfile/entrypoint/工具安装）**：仍在做 apt/pip/go 包体积测量与 Dockerfile 草稿；待合并后本地 build + `image-check.sh` + `doctor --tools` + arona-exec 降权容器测试。
+- **真实模型烟测 `LIVE_MODEL_PASS`**：阻塞于 `LLM_API_KEY` revoked（端到端直连实验见 §3）；`LLM_MODEL` 未设置。
+- **真实平台 `PLATFORM_E2E_PASS`**：阻塞于 `BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 未注入。
+- **GitHub 推送/Release**：代码已提交到本地 `main`；`.workpile/` 曾被早期提交跟踪，推送前必须按 `docs/LEAD_REVIEW_NOTES.md` 重写历史（orphan root）并再次 secret-scan。
