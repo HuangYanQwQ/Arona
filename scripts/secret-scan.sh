@@ -183,8 +183,11 @@ function placeholderish(v,   lv) {
   if (lv ~ /^(test|fake|fixture|mock|dummy|sample|synthetic|example)[-_]/) return 1
   if (lv ~ /^\$/) return 1
   if (lv ~ /^(set|missing|unset|none|empty|redacted)$/) return 1
-  # Identifier references in code/doc text (an env-style ALL_CAPS symbol) are not literal secrets.
+  # Identifier references in code/doc text (an env-style ALL_CAPS symbol, or a code expression
+  # like `env.BENCHMARK_TOKEN` / `process.env.LLM_API_KEY`) are not literal secrets.
   if (v ~ /^[A-Z][A-Z0-9_]*$/) return 1
+  if (v ~ /^(process\.)?env\.[A-Z][A-Z0-9_]*$/) return 1
+  if (v ~ /^[a-z][A-Za-z0-9_]*\.[A-Z][A-Z0-9_]*$/) return 1
   return 0
 }
 function report(display, lineno, rule,   out, sep, allow_display) {

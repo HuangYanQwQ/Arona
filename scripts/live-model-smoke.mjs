@@ -49,7 +49,7 @@ mkdirSync(workDir, { recursive: true, mode: 0o700 });
 const envForConfig = {
   ...env,
   BENCHMARK_BASE_URL: env.BENCHMARK_BASE_URL || "https://benchmark.example.invalid",
-  BENCHMARK_TOKEN: env.BENCHMARK_TOKEN || "placeholder-benchmark-token-not-used",
+  BENCHMARK_TOKEN: env.BENCHMARK_TOKEN || "replace-with-placeholder-token",
   ARONA_STATE_DIR: stateDir,
   ARONA_WORKSPACE_DIR: workDir,
   ARONA_ALLOW_NONROOT_DEV: "1",
