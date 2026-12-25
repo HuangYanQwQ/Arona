@@ -308,7 +308,8 @@ END { if (FOUND > 0) exit 1 }
 ALLOW_ARGS=()
 if [ "$USE_ALLOWLIST" -eq 1 ]; then ALLOW_ARGS=(-v "allowfile=$ALLOWLIST"); fi
 CUSTOM_ARGS=()
-if [ -n "$CUSTOM_FILE" ]; then CUSTOM_ARGS=(-v "customfile=$CUSTOM_FILE"); fi
+PREFILTER=1
+if [ -n "$CUSTOM_FILE" ]; then CUSTOM_ARGS=(-v "customfile=$CUSTOM_FILE"); PREFILTER=0; fi
 
 FINDINGS=0
 SCANNED=0
@@ -327,12 +328,23 @@ scan_text_files() { # args: strip-prefix label; then absolute file paths
   [ "$#" -gt 0 ] || return 0
   local -a text_files=()
   local f
-  while IFS= read -r -d '' f; do
-    text_files+=("$f")
-  done < <(printf '%s\0' "$@" | xargs -0 -r grep -IlZ '' 2>/dev/null || true)
+  # Fast fixed-string prefilter: only files containing at least one candidate marker need awk.
+  # Every rule's trigger substring is listed (the personal-email '@' only when the email rule is
+  # enabled). Custom patterns/file scanning bypass the prefilter (PRE=0) so nothing is missed.
+  local -a pf_args=(-e '-----BEGIN' -e 'sk-' -e 'ghp_' -e 'gho_' -e 'ghu_' -e 'ghs_' -e 'ghr_' -e 'AKIA' -e 'BENCHMARK_TOKEN' -e 'LLM_API_KEY' -e 'OPENAI_API_KEY' -e 'Bearer' -e 'bearer' -e 'api_key' -e 'api-key' -e 'apiKey' -e "$FORB1" -e "$FORB2")
+  if [ "${EMAIL_FLAG:-1}" != "0" ]; then pf_args+=(-e '@'); fi
+  if [ "$PREFILTER" -eq 1 ]; then
+    while IFS= read -r -d '' f; do
+      text_files+=("$f")
+    done < <(printf '%s\0' "$@" | xargs -0 -r grep -IlZF "${pf_args[@]}" 2>/dev/null || true)
+  else
+    while IFS= read -r -d '' f; do
+      text_files+=("$f")
+    done < <(printf '%s\0' "$@" | xargs -0 -r grep -IlZ '' 2>/dev/null || true)
+  fi
   SCANNED=$((SCANNED + ${#text_files[@]}))
   # Scan in batches so very large filesystems (container exports) never exceed ARG_MAX.
-  local batch_size=512 i start end n
+  local batch_size=256 i start end n
   n=${#text_files[@]}
   i=0
   while [ "$i" -lt "$n" ]; do
