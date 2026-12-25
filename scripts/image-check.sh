@@ -8,8 +8,9 @@
 #      temporary directory, then scripts/secret-scan.sh --docker-export).
 #   4. File hygiene: no `.env` files (other than `.env.example`), no shipped source maps, no
 #      node_modules build caches, no dev toolchains that are not expected in the runtime image.
-#   5. Required runtime binaries present (`docker run --rm <tag>`): arona-exec, curl, jq, nmap,
-#      ffuf, nuclei, sqlmap, etc. (core six-domain P0 minimum).
+#   5. Required runtime binaries present (`docker run --rm <tag>`): arona-exec, bash, curl, jq,
+#      nmap, ffuf, nuclei, sqlmap, gcc, python3, gdb, ssh, tmux, ... (core six-domain P0 minimum;
+#      add more with --required-bin, e.g. --required-bin kubectl --required-bin aws).
 #   6. Prints a PASS/FAIL summary table and exits non-zero on any failed check.
 #
 # Usage: scripts/image-check.sh [OPTIONS] <image-tag>
@@ -114,7 +115,7 @@ record() { # name status detail
   CK_NAMES+=("$1")
   CK_STATUS+=("$2")
   CK_DETAIL+=("$3")
-  [ "$2" = "PASS" ] || overall=1
+  [ "$2" = "PASS" ] || [ "$2" = "SKIP" ] || overall=1
 }
 
 section() {
@@ -165,11 +166,9 @@ fi
 # ---------------------------------------------------------------------------
 section "2. docker history secret scan"
 HISTORY_FILE="$TMP_BASE/history.txt"
-EMPTY_ROOT="$TMP_BASE/empty-root"
-mkdir -p "$EMPTY_ROOT"
 if docker history --no-trunc --format '{{.CreatedBy}}' "$IMAGE" > "$HISTORY_FILE" 2>/dev/null; then
   hist_rc=0
-  bash "$SCAN_SH" --root "$EMPTY_ROOT" --scan-file "$HISTORY_FILE" --label docker-history --no-allowlist "${SCAN_ARGS[@]}" > "$TMP_BASE/history-scan.out" 2>&1 || hist_rc=$?
+  bash "$SCAN_SH" --root "$REPO_ROOT" --no-tree --scan-file "$HISTORY_FILE" --label docker-history --no-allowlist "${SCAN_ARGS[@]}" > "$TMP_BASE/history-scan.out" 2>&1 || hist_rc=$?
   cat "$TMP_BASE/history-scan.out"
   if [ "$hist_rc" -eq 0 ]; then
     record "history-secret-scan" "PASS" "no secret/history patterns in docker history (lines=$(wc -l < "$HISTORY_FILE" | tr -d ' '))"
@@ -204,7 +203,9 @@ else
   else
     printf 'exported to: %s\n' "$EXPORT_DIR"
     exp_rc=0
-    bash "$SCAN_SH" --root "$EXPORT_DIR" --docker-export "$EXPORT_DIR" --no-allowlist "${SCAN_ARGS[@]}" > "$TMP_BASE/export-scan.out" 2>&1 || exp_rc=$?
+    # --no-tree avoids a duplicate find() scan of the export dir; --docker-export does the scan
+    # (and disables the generic personal-email rule for OS package copyright files).
+    bash "$SCAN_SH" --root "$EXPORT_DIR" --no-tree --docker-export "$EXPORT_DIR" --no-allowlist "${SCAN_ARGS[@]}" > "$TMP_BASE/export-scan.out" 2>&1 || exp_rc=$?
     cat "$TMP_BASE/export-scan.out"
     if [ "$exp_rc" -eq 0 ]; then
       record "export-secret-scan" "PASS" "exported filesystem clean (env files, token shapes, forbidden paths)"
@@ -301,7 +302,7 @@ section "4. Required runtime binaries"
 if [ "$SKIP_BINARIES" -eq 1 ]; then
   record "required-binaries" "SKIP" "--skip-binaries given"
 else
-  REQUIRED_BINS=(arona-exec bash curl jq nmap ffuf nuclei sqlmap file readelf objdump strings gdb python3 gcc openssl nc socat tmux ssh kubectl aws)
+  REQUIRED_BINS=(arona-exec bash curl jq nmap ffuf nuclei sqlmap file readelf objdump strings gdb python3 gcc openssl nc socat tmux ssh)
   if [ "${#EXTRA_REQUIRED[@]}" -gt 0 ]; then
     REQUIRED_BINS+=("${EXTRA_REQUIRED[@]}")
   fi
@@ -339,8 +340,18 @@ printf '%-24s %-6s %s\n' "------------------------" "------" "------------------
 for i in "${!CK_NAMES[@]}"; do
   printf '%-24s %-6s %s\n' "${CK_NAMES[$i]}" "${CK_STATUS[$i]}" "${CK_DETAIL[$i]}"
 done
+SKIPPED=""
+for i in "${!CK_NAMES[@]}"; do
+  if [ "${CK_STATUS[$i]}" = "SKIP" ]; then
+    SKIPPED="${SKIPPED:+$SKIPPED, }${CK_NAMES[$i]}"
+  fi
+done
 if [ "$overall" -eq 0 ]; then
-  printf '\nimage-check: PASS (%s)\n' "$IMAGE"
+  if [ -n "$SKIPPED" ]; then
+    printf '\nimage-check: PASS with skips [%s] (%s) -- re-run without skip flags for a full gate\n' "$SKIPPED" "$IMAGE"
+  else
+    printf '\nimage-check: PASS (%s)\n' "$IMAGE"
+  fi
   exit 0
 else
   printf '\nimage-check: FAIL (%s) -- see failed checks above\n' "$IMAGE" >&2

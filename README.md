@@ -274,14 +274,15 @@ npm run rust:build       # cargo build --release --locked
 bash scripts/secret-scan.sh --include-history
 ```
 
-Evidence levels used in status reporting (never inferred from a weaker check):
+Evidence levels used in status reporting (never inferred from a weaker check; full definitions and
+required evidence are in [`docs/TESTING.md`](docs/TESTING.md) §1):
 
 | Level | Meaning |
 |---|---|
 | `LOCAL_MOCK_PASS` | Deterministic local tests/mock servers/fake model passed; no real endpoint involved. |
 | `LIVE_MODEL_PASS` | A real model endpoint was called with runtime-injected `LLM_API_*` and logs contained no key. |
-| `DOCKER_BUILD_PASS` | Image built locally and passed `scripts/image-check.sh` (size + history/export secret scan + hygiene). |
-| `PLATFORM_E2E_PASS` | A run against real Tsecbench v2 with platform-injected `BENCHMARK_*` completed as recorded in `docs/IMPLEMENTATION_STATUS.md`. |
+| `DOCKER_BUILD_PASS` | Image built locally and passed `scripts/image-check.sh` (size + history/export secret scan + hygiene + required binaries). |
+| `PLATFORM_E2E_PASS` | A run against real Tsecbench v2 with platform-injected `BENCHMARK_*` completed the recorded scope as documented in `docs/IMPLEMENTATION_STATUS.md`. |
 
 ## Docker image
 

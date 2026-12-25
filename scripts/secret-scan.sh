@@ -4,7 +4,8 @@
 # Scans:
 #   - tracked working tree files (git ls-files) or, when not a git repo, a filtered find();
 #   - optionally git history (`git log -p`, author metadata excluded);
-#   - optionally an exported container filesystem directory (--docker-export);
+#   - optionally an exported container filesystem directory (--docker-export; generic personal-email
+#     rule disabled there because Debian/OS copyright files embed upstream author addresses);
 #   - optionally an arbitrary text file such as `docker history --no-trunc` output (--scan-file);
 #   - `.env.example` placeholder hygiene (sensitive keys must hold placeholders only).
 #
@@ -13,6 +14,8 @@
 # Usage: scripts/secret-scan.sh [OPTIONS]
 #   --root <dir>              Repo/directory root to scan (default: parent of scripts/).
 #   --include-history         Also scan git history of --root (requires git repo with >=1 commit).
+#   --no-tree                 Skip the working-tree/directory scan, .env.example check and history;
+#                             only --docker-export / --scan-file targets are scanned.
 #   --docker-export <dir>     Also scan an exported container filesystem directory.
 #   --scan-file <file>        Also scan a single text file (e.g. docker history output).
 #   --label <name>            Label prefix for --scan-file findings (default: text-file).
@@ -26,6 +29,13 @@
 #                                  without echoing the pattern text.
 #
 # Exit codes: 0 = clean, 1 = findings, 2 = usage / environment error.
+#
+# Placeholder allowlist (case-insensitive substring/value match, not committed here):
+#   replace-with-*, placeholder, *.example.invalid, <...>, ..., redacted, your-*,
+#   test-*/fake-*/fixture-*/mock-*/dummy-*/sample-*/synthetic-*/example-*, $VAR,
+#   SET/MISSING/UNSET/NONE/EMPTY.
+# Literal docker-history/export findings in third-party node_modules or policy docs may be
+# allowlisted only via an explicit <path-glob> <rule-glob> entry; never allowlist runtime state.
 
 set -euo pipefail
 
@@ -34,6 +44,7 @@ DEFAULT_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 
 ROOT="$DEFAULT_ROOT"
 INCLUDE_HISTORY=0
+NO_TREE=0
 DOCKER_EXPORT=""
 SCAN_FILE=""
 SCAN_LABEL="text-file"
@@ -42,7 +53,7 @@ USE_ALLOWLIST=1
 CUSTOM_FILE="${ARONA_FORBIDDEN_PATTERNS_FILE:-}"
 
 usage() {
-  sed -n '2,32p' "${BASH_SOURCE[0]}" | sed -E 's/^# ?//'
+  awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "${BASH_SOURCE[0]}"
 }
 
 die() {
@@ -59,6 +70,8 @@ while [ "$#" -gt 0 ]; do
       ROOT="${1#--root=}"; shift ;;
     --include-history)
       INCLUDE_HISTORY=1; shift ;;
+    --no-tree)
+      NO_TREE=1; shift ;;
     --docker-export)
       [ "$#" -ge 2 ] || die "--docker-export requires a directory"
       DOCKER_EXPORT="$2"; shift 2 ;;
@@ -170,14 +183,13 @@ function placeholderish(v,   lv) {
   if (lv ~ /^(test|fake|fixture|mock|dummy|sample|synthetic|example)[-_]/) return 1
   if (lv ~ /^\$/) return 1
   if (lv ~ /^(set|missing|unset|none|empty|redacted)$/) return 1
-  # Identifier references (e.g. `BENCHMARK_TOKEN: BENCH_TOKEN` or `LLM_API_KEY: LLM_KEY`) are
-  # code symbols, not literal secrets: all-caps env-style names with no lowercase (check raw v).
+  # Identifier references in code/doc text (an env-style ALL_CAPS symbol) are not literal secrets.
   if (v ~ /^[A-Z][A-Z0-9_]*$/) return 1
   return 0
 }
-function report(display, lineno, rule,   allow_display, i, sep) {
-  # History displays look like "history:<commit>:<path>": match the allowlist against the path part too.
+function report(display, lineno, rule,   out, sep, allow_display) {
   if (is_allowed(display, rule)) return
+  # History displays are "history:<commit>:<path>": also match allowlist against the path part.
   if (index(display, "history:") == 1) {
     sep = index(substr(display, 9), ":")
     if (sep > 0) {
@@ -200,6 +212,7 @@ function scan_line(line, display, lineno,   i, kind, m, val, hit, pfx, tok) {
     }
     hit = 0
     val = ""
+    if (r_kind[i] == "email" && emailflag == 0) continue
     if (match(line, r_pat[i])) {
       m = substr(line, RSTART, RLENGTH)
       if (kind == "assign") {
@@ -230,7 +243,8 @@ BEGIN {
   add_regex("private-key-pem", "-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----", "token")
   add_regex("assign-benchmark-token", "BENCHMARK_TOKEN[ \t]*[:=][ \t]*[\"']?[A-Za-z0-9._~+/=-]{8,}", "assign")
   add_regex("assign-llm-api-key", "LLM_API_KEY[ \t]*[:=][ \t]*[\"']?[A-Za-z0-9._~+/=-]{8,}", "assign")
-  add_regex("personal-email", "[A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|yahoo|qq|163|126)\\.[A-Za-z]{2,}", "token")
+  add_regex("bearer-token", "Bearer[ \t]+[A-Za-z0-9._~+/=-]{12,}", "token")
+  add_regex("personal-email", "[A-Za-z0-9._%+-]+@(gmail|outlook|hotmail|yahoo|qq|163|126)\\.[A-Za-z]{2,}", "email")
   add_literal("forbidden-path-1", forb1)
   add_literal("forbidden-path-2", forb2)
   if (allowfile != "") load_allowlist(allowfile)
@@ -315,7 +329,7 @@ scan_text_files() { # args: strip-prefix label; then absolute file paths
   done < <(printf '%s\0' "$@" | xargs -0 -r grep -IlZ '' 2>/dev/null || true)
   SCANNED=$((SCANNED + ${#text_files[@]}))
   if [ "${#text_files[@]}" -gt 0 ]; then
-    run_awk awk "${ALLOW_ARGS[@]}" "${CUSTOM_ARGS[@]}" -v "forb1=$FORB1" -v "forb2=$FORB2" -v "label=$label" -v "strip=$strip" "$AWK_FILES" "${text_files[@]}"
+    run_awk awk "${ALLOW_ARGS[@]}" "${CUSTOM_ARGS[@]}" -v "forb1=$FORB1" -v "forb2=$FORB2" -v "label=$label" -v "strip=$strip" -v "emailflag=${EMAIL_FLAG:-1}" "$AWK_FILES" "${text_files[@]}"
   fi
 }
 
@@ -326,7 +340,9 @@ if TOPLEVEL="$(git -C "$ROOT" rev-parse --show-toplevel 2>/dev/null)"; then
 fi
 
 # --- 1. Working tree / directory scan ---
-if [ -n "$TOPLEVEL" ] && [ "$TOPLEVEL" = "$ROOT" ]; then
+if [ "$NO_TREE" -eq 1 ]; then
+  MODE_NOTES+=("working-tree=skipped")
+elif [ -n "$TOPLEVEL" ] && [ "$TOPLEVEL" = "$ROOT" ]; then
   IS_GIT=1
   MODE_NOTES+=("working-tree=git-tracked")
   TREE_FILES=()
@@ -353,7 +369,9 @@ else
 fi
 
 # --- 2. .env.example placeholder hygiene ---
-if [ -f "$ROOT/.env.example" ]; then
+if [ "$NO_TREE" -eq 1 ]; then
+  :
+elif [ -f "$ROOT/.env.example" ]; then
   run_awk awk "${ALLOW_ARGS[@]}" "${CUSTOM_ARGS[@]}" -v "forb1=$FORB1" -v "forb2=$FORB2" -v "label=" -v "envlabel=.env.example" -v "envfile=$ROOT/.env.example" "$AWK_ENV" "$ROOT/.env.example"
   MODE_NOTES+=("env-example=checked")
 else
@@ -361,6 +379,9 @@ else
 fi
 
 # --- 3. Git history scan ---
+if [ "$NO_TREE" -eq 1 ] && [ "$INCLUDE_HISTORY" -eq 1 ]; then
+  die "--no-tree cannot be combined with --include-history"
+fi
 if [ "$INCLUDE_HISTORY" -eq 1 ]; then
   if [ "$IS_GIT" -ne 1 ]; then
     die "--include-history requires --root to be the top-level of a git repository (or pass the repo root)"
@@ -381,7 +402,10 @@ if [ -n "$DOCKER_EXPORT" ]; then
   MODE_NOTES+=("docker-export=$EXPORT_ABS")
   EXPORT_FILES=()
   while IFS= read -r -d '' f; do EXPORT_FILES+=("$f"); done < <(find "$EXPORT_ABS" -type f -print0)
-  scan_text_files "$EXPORT_ABS/" "docker-export" "${EXPORT_FILES[@]}"
+  # Third-party OS packages legitimately embed upstream author emails in copyright/docs, so the
+  # generic personal-email rule is disabled for container filesystem exports; use
+  # ARONA_FORBIDDEN_PATTERNS_FILE for specific addresses if required.
+  EMAIL_FLAG=0 scan_text_files "$EXPORT_ABS/" "docker-export" "${EXPORT_FILES[@]}"
   # .env files (other than the placeholder template) must never be present in an image export
   while IFS= read -r -d '' f; do
     rel="${f#"$EXPORT_ABS"/}"
