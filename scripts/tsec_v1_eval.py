@@ -55,11 +55,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--code", help="solve only this unique_code")
     ap.add_argument("--limit", type=int, default=0, help="max challenges this session (0 = all unfinished)")
     ap.add_argument("--minutes-per-challenge", type=int, default=20)
-    ap.add_argument("--rounds", type=int, default=4)
+    ap.add_argument("--rounds", type=int, default=6)
     ap.add_argument("--gap", type=int, default=5)
     ap.add_argument("--arona-cmd", default="arona")
     ap.add_argument("--arona-env-file", help="file with extra ARONA_* KEY=VALUE lines (never tokens)")
-    ap.add_argument("--total-minutes", type=int, default=0, help="overall deadline for this driver (0 = unlimited)")
+    ap.add_argument("--total-minutes", type=int, default=330, help="overall deadline for this driver (0 = unlimited)")
     ap.add_argument("--json-out", help="path to write sanitized JSON report")
     args = ap.parse_args(argv)
 
@@ -116,15 +116,45 @@ def main(argv: list[str] | None = None) -> int:
                     "flag_count": ch.flag_count,
                     "correct_flag_count": ch.correct_flag_count,
                 }
-                started = client.start_challenge(code)
+                # Start with bounded retry on platform capacity / resource errors.
+                started = None
+                start_attempts = 0
+                while started is None:
+                    start_attempts += 1
+                    try:
+                        started = client.start_challenge(code)
+                    except InvalidState as exc:
+                        msg = str(exc).lower()
+                        if "max active" in msg and start_attempts <= 30:
+                            wait = min(30, 5 * start_attempts)
+                            print(f"[eval] {code}: max active; waiting {wait}s ({start_attempts})", file=sys.stderr)
+                            time.sleep(wait)
+                            continue
+                        entry["start_error"] = redact(str(exc), secrets)[:200]
+                        break
+                    except ResourceUnavailable as exc:
+                        if start_attempts <= 30:
+                            wait = min(30, 5 * start_attempts)
+                            print(f"[eval] {code}: resource unavailable; waiting {wait}s", file=sys.stderr)
+                            time.sleep(wait)
+                            continue
+                        entry["start_error"] = redact(str(exc), secrets)[:200]
+                        break
+                if started is None:
+                    report["challenges"].append(entry)
+                    continue
                 entry["started"] = True
+                entry["start_attempts"] = start_attempts
                 entry["address_count"] = len(started.container_addr or [])
                 t0 = time.time()
                 try:
                     minutes = args.minutes_per_challenge
                     if deadline is not None:
                         left = max(2, int((deadline - time.time()) / 60))
-                        minutes = min(minutes, left)
+                        # Dynamic share: remaining time / remaining unfinished challenges (floor 4 min, cap per-challenge).
+                        rem_challenges = max(1, len(unfinished) - unfinished.index(ch))
+                        share = max(4, int(left / rem_challenges))
+                        minutes = max(1, min(args.minutes_per_challenge, share, left))
                     cmd = [
                         *solver,
                         "solve",
