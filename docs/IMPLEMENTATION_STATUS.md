@@ -126,12 +126,16 @@
 - **容器内 doctor --tools**：`docker run --rm ... arona:local doctor --tools` → `Result: OK`；present 38 项（curl, jq, nmap, ffuf, gobuster, dirsearch, nuclei, sqlmap, nikto, whatweb, wafw00f, file, readelf, objdump, strings, gdb, ROPgadget, patchelf, checksec, binwalk, yara, gcc, make, nasm, python3, openssl, nc, socat, tmux, git, ssh, proxychains4, redis-cli, mysql, psql, smbclient, aws, kubectl）；missing 仅 `ropper`、`openssh-client`（命令名是 `ssh`）。nuclei v3.11.1、ffuf 2.3.0、sqlmap 1.7.2、gcc 12.2、gdb 13.1、aws-cli 2.9.19、kubectl v1.38.0、chromium-headless-shell 156。
 - **arona-exec 容器内自检**：`docker run --rm arona:local arona-exec --self-test` → `self-test: PASS (euid=0 -> uid=20001, env sanitized=true)`。
 - **六域工具最小调用（经 arona-exec，uid=20001）**：在容器内通过 `arona-exec --json` 实际执行 `id -u`（=20001）、file/readelf/nmap/`python3 import pwn,requests,cryptography`/openssl/jq/curl/gcc/ROPgadget/yara/ffuf/tmux/kubectl/aws → `ok=true, exit=0, timedOut=false`，输出见命令记录（未入库）。
-- **secret-scan**：`bash scripts/secret-scan.sh --include-history` → PASS（0 findings, 118 files）；负向测试（真实形态 token）exit 1 且不回显值。
+- **secret-scan**：`bash scripts/secret-scan.sh --include-history` → PASS（0 findings；重写后 117 tracked files）；负向测试（真实形态 token）exit 1 且不回显值。
+- **全量测试（最终）**：`bash scripts/test.sh` → `tsc-typecheck PASS / vitest PASS (23 files, 207 tests) / cargo-test PASS (27) / cargo-clippy PASS`；`test_rc=0`。
+- **image-check（最终）**：`bash scripts/image-check.sh arona:local` → **PASS**（8 项全过：size-gate 2,799,520,704 bytes、history-secret-scan、export-secret-scan 1481 text files / 0 findings、no-env-files、no-source-maps、no-nm-caches、no-dev-toolchain、required-binaries 20/20）。
 - **真实流程/审查修复**：对抗性审查（4 视角 + verify）确认并修复 20 项 high/medium 缺陷（见 §9）：scheduler deadline drain、提交响应否定词分类、429 retryable pending、submit_flag ok 语义、commander SessionBudget 计数、evidence 仅允许 arona_bash 输出、specialist allowlist 强制、session JSONL umask/0600、quota 后 unlink、pi --version 最小 env、Rust no_new_privs fail-closed / RLIMIT_AS 时序 / pre-exec KillWait 等。
 
 ### 8.2 未完成 / 阻塞
 
 - **真实平台 `PLATFORM_E2E_PASS`**：`BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 当前为 MISSING，无法探测 Tsecbench v2 真实接口与评测；**BLOCKED（需平台/用户注入）**。
 - **正式平台 `LLM_API_*`**：`LLM_API_KEY` revoked、`LLM_MODEL` 未设置；当前 `LIVE_MODEL_PASS` 使用进程环境显式 override 完成 smoke，**平台真实运行时仍需有效 `LLM_API_KEY`/`LLM_MODEL`**。
-- **GitHub push/Release**：待整理干净历史并推送（见 §10）。
+- **GitHub push**：已完成。历史已用 `git filter-branch --index-filter 'git rm -r --cached --ignore-unmatch .workpile'` 重写并从对象库彻底清除（`git rev-list --objects --all | grep -c workpile` = 0）；`git push -u origin main` → `4c3f8ba`；`git push origin v0.1.0` → tag `8d2712f` 已推送到 `https://github.com/HuangYanQwQ/Arona.git`（SSH 认证）；`git ls-remote origin` 确认 main + tag 存在。重写后 `bash scripts/secret-scan.sh --include-history` → PASS（117 tracked files / 0 findings）。
+- **GitHub Release assets**：**BLOCKED（需 GH_TOKEN）**。当前环境无 `GH_TOKEN`/`GITHUB_TOKEN`/`gh` CLI；匿名 API 创建返回 401（`Requires authentication`）， Releases 列表为 0。本地已完成 `bash scripts/release.sh --prepare --tag --skip-build --skip-tests`：`release/0.1.0/{arona-exec-linux-amd64 (430,232 bytes), arona-source-0.1.0.tar.gz (408,758 bytes), SHA256SUMS, RELEASE_INFO.txt}`，`sha256sum -c SHA256SUMS` 全部 OK；tag `v0.1.0` 已推送。补建 Release 命令（有 token 时）：
+  `GH_TOKEN=<token> gh release create v0.1.0 --title "Arona v0.1.0" --notes-file <notes.md> release/0.1.0/arona-exec-linux-amd64 release/0.1.0/arona-source-0.1.0.tar.gz release/0.1.0/SHA256SUMS release/0.1.0/RELEASE_INFO.txt`（或 `bash scripts/release.sh --push`）。
 
