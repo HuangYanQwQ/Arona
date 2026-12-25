@@ -133,8 +133,9 @@
 
 ### 8.2 进行中/未完成
 
-- **Worker D（Rust arona-exec）**：源码在写（`crates/arona-exec/src/{protocol,capture,exec,sys,main}.rs` + `tests/integration.sh`），尚未合并到主仓；待合并后运行 `cargo test --locked`、`clippy -D warnings`、release build 与 root 容器集成测试。
-- **Worker E（Dockerfile/entrypoint/工具安装）**：仍在做 apt/pip/go 包体积测量与 Dockerfile 草稿；待合并后本地 build + `image-check.sh` + `doctor --tools` + arona-exec 降权容器测试。
+- **Worker D（Rust arona-exec）已合并**：`crates/arona-exec/{Cargo.toml,Cargo.lock,src/*.rs,tests/integration.sh}`；`cargo test --locked` 27 passed；`cargo clippy --all-targets -- -D warnings` exit 0；release binary 430,216 bytes；host dev 集成 37 pass/1 skip；**root Docker（debian:bookworm-slim）集成 41 pass / 0 fail**（UID/GID drop、空 groups、env 清理、`/proc/<pid>/environ` 不可读、symlink escape 拒绝、超时杀孙进程、SIGKILL escalation、10 MiB flood、RLIMIT FSIZE/NOFILE/AS/NPROC、artifact 0600、exec 失败结构化）。
+  - 集成发现并修复：`RLIMIT_NPROC` 按 real UID 计数，dev 模式下限制到 256 会阻止 fork；已改为仅在 root drop 模式应用（`IdentityMode::Drop`）。修复后 Node wrapper 对真实 Rust binary 执行成功（`REAL_EXEC_OK`）。
+- **Worker E（Dockerfile/entrypoint/工具安装）**：仍在做 apt/pip/go 包体积测量与 Dockerfile 草稿（尚未交付 `deploy/Dockerfile`）；待合并后本地 build + `image-check.sh` + `doctor --tools` + arona-exec 降权容器测试。
 - **真实模型烟测 `LIVE_MODEL_PASS`**：阻塞于 `LLM_API_KEY` revoked（端到端直连实验见 §3）；`LLM_MODEL` 未设置。
 - **真实平台 `PLATFORM_E2E_PASS`**：阻塞于 `BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 未注入。
 - **GitHub 推送/Release**：代码已提交到本地 `main`；`.workpile/` 曾被早期提交跟踪，推送前必须按 `docs/LEAD_REVIEW_NOTES.md` 重写历史（orphan root）并再次 secret-scan。
