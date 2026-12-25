@@ -379,6 +379,20 @@ export function createEvidenceService(deps: EvidenceServiceDeps): EvidenceServic
   const recordFromToolCall: EvidenceService["recordFromToolCall"] = (input) => {
     const tc = getToolCallRow(input.challengeId, input.toolCallId);
     if (!tc) throw new EvidenceError("TOOL_CALL_NOT_FOUND", "no recorded tool call for this challenge and tool call id");
+    // Evidence must derive from real executed output, never from the evidence tool's own call or
+    // other non-exec bookkeeping rows: command_output/http/observation require an arona_exec
+    // (arona_bash) call with an output artifact or stdout/stderr hash. File evidence uses recordFile.
+    if (tc.tool_name !== "arona_bash") {
+      throw new EvidenceError(
+        "NOT_EXEC_OUTPUT",
+        input.kind === "observation"
+          ? "observation evidence must derive from an arona_bash tool call output"
+          : `${input.kind} evidence must derive from an arona_bash command output`,
+      );
+    }
+    if ((tc.artifact_path === null || tc.artifact_path === undefined) && (tc.sha256 === null || tc.sha256 === undefined)) {
+      throw new EvidenceError("NOT_EXEC_OUTPUT", "tool call has no recorded output artifact or hash");
+    }
 
     const artifact = tc.artifact_path ? readArtifactPath(input.challengeId, tc.artifact_path) : {};
     let sha = tc.sha256 ?? null;

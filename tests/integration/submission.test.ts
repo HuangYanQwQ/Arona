@@ -228,14 +228,15 @@ describe("SubmissionGate happy path", () => {
     expect(results).toEqual(["accepted", "duplicate"]);
   });
 
-  it("treats accepted-signal HTTP acknowledgment without explicit acceptance as pending", async () => {
+  it("treats explicit boolean success (ok:true) as accepted, consistent with the client classifier", async () => {
     const ctx = await setup({ submitMode: "accepted-implicit" });
     addEvidence(ctx, "ev-1", CHAL_ID);
     const gate = ctx.makeGate();
     const res = await gate.submit(CHAL_ID, CODE, { candidate: FAKE_FLAG_ALPHA, evidenceIds: ["ev-1"], rationale: "implicit" }, {});
-    expect(res.receipt.inferredResult).toBe("pending");
-    expect(res.message).toMatch(/pending|await/i);
-    expect(ctx.db.listSubmissions(CHAL_ID)[0]!.inferred_result).toBe("pending");
+    // Explicit boolean success flags ({ok:true}, {success:true}) are classified accepted by
+    // classifySubmitResponse; the gate must agree rather than leaving the receipt pending.
+    expect(res.receipt.inferredResult).toBe("accepted");
+    expect(ctx.db.listSubmissions(CHAL_ID)[0]!.inferred_result).toBe("accepted");
   });
 });
 
@@ -444,7 +445,7 @@ describe("SubmissionGate outcome handling", () => {
     expect(ctx.srv.listRequests).toHaveLength(1);
   });
 
-  it("leaves capacity-limited submit pending and does not mark rejected", async () => {
+  it("leaves capacity-limited submit pending and allows retrying the same candidate after 429", async () => {
     const ctx = await setup({ submitMode: "rate-limited" });
     addEvidence(ctx, "ev-1", CHAL_ID);
     const gate = ctx.makeGate();
@@ -452,11 +453,17 @@ describe("SubmissionGate outcome handling", () => {
     expect(res.receipt.inferredResult).toBe("pending");
     expect(res.message).toMatch(/capacity|rate/i);
     expect(ctx.db.listSubmissions(CHAL_ID)[0]!.inferred_result).toBe("pending");
-    // Not rejected: bucket changed to accepted, a retry of the SAME candidate still goes through? No —
-    // ledger dedupes by candidate hash; pending rows are still duplicates. Assert duplicate semantics.
+    expect(ctx.db.listSubmissions(CHAL_ID)[0]!.response_json).toContain("retryable");
+    // A 429 means the server did NOT process the submit, so a retry of the SAME candidate must be
+    // allowed to reach the server once capacity recovers (not suppressed as a duplicate).
     ctx.srv.configure({ submitMode: "explicit-accepted" });
     const retry = await gate.submit(CHAL_ID, CODE, { candidate: FAKE_FLAG_ALPHA, evidenceIds: ["ev-1"], rationale: "retry" }, {});
-    expect(retry.receipt.inferredResult).toBe("duplicate");
+    expect(retry.receipt.inferredResult).toBe("accepted");
+    expect(ctx.srv.submitRequests).toHaveLength(2);
+    // Once accepted, the same candidate is permanently deduplicated.
+    const again = await gate.submit(CHAL_ID, CODE, { candidate: FAKE_FLAG_ALPHA, evidenceIds: ["ev-1"], rationale: "again" }, {});
+    expect(again.receipt.inferredResult).toBe("duplicate");
+    expect(ctx.srv.submitRequests).toHaveLength(2);
   });
 
   it("propagates AuthError (401) and leaves the row pending, never rejected", async () => {

@@ -617,7 +617,7 @@ describe("arona_submit_flag / arona_task_status / arona_task_finish / delegate",
     });
     const tools = buildTools(deps);
     // insert an evidence row via service and a submission row in the DB ledger
-    deps.evidence.bindToolCall({ challengeId: challenge.challengeId, toolCallId: "tc-x", toolName: "arona_bash", snippet: "out" });
+    deps.evidence.bindToolCall({ challengeId: challenge.challengeId, toolCallId: "tc-x", toolName: "arona_bash", snippet: "out", sha256: sha256Hex("out") });
     deps.evidence.recordFromToolCall({ challengeId: challenge.challengeId, toolCallId: "tc-x", kind: "observation", confidence: "observed" });
     env.db.claimSubmission({
       id: "sub-row-1",

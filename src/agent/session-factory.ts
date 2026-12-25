@@ -284,9 +284,9 @@ export async function createAronaSession(deps: SessionFactoryDeps, args: CreateS
   if (unexpected.length > 0) {
     throw new Error(`${role === "commander" ? "Commander" : "Specialist"} tool factory produced non-allowlisted tools: ${unexpected.join(", ")}`);
   }
-  if (role === "commander") {
-    const missing = expected.filter((n) => !toolNames.includes(n));
-    if (missing.length > 0) throw new Error(`Commander tool factory missing required tools: ${missing.join(", ")}`);
+  const missing = expected.filter((n) => !toolNames.includes(n));
+  if (missing.length > 0) {
+    throw new Error(`${role === "commander" ? "Commander" : "Specialist"} tool factory missing required tools: ${missing.join(", ")}`);
   }
 
   // 2. Ephemeral agent dir + 0700 session dir.
@@ -343,8 +343,21 @@ export async function createAronaSession(deps: SessionFactoryDeps, args: CreateS
   });
   await loaderWithSkills.reload();
 
-  const sessionManager = SessionManager.create(args.challenge.workspace.root, args.challenge.sessionDir);
-  const initialSessionFile = sessionManager.getSessionFile();
+  // SessionManager may create/open the JSONL file at construction; tighten permissions (0600)
+  // immediately so a live session is never world-readable under a permissive umask.
+  const prevUmask = process.umask(0o077);
+  let sessionManager: SessionManager;
+  let initialSessionFile: string | undefined;
+  try {
+    sessionManager = SessionManager.create(args.challenge.workspace.root, args.challenge.sessionDir);
+    initialSessionFile = sessionManager.getSessionFile();
+    if (initialSessionFile) {
+      // SessionManager may defer file creation; write the header eagerly via SessionManager API? Attempt chmod if present.
+      secureSessionFile(initialSessionFile);
+    }
+  } finally {
+    process.umask(prevUmask);
+  }
 
   // 3. Create the Pi session with strict tool allowlist.
   const thinkingLevel = config.model.reasoningEffort;
@@ -362,6 +375,12 @@ export async function createAronaSession(deps: SessionFactoryDeps, args: CreateS
     customTools: tools,
   });
   const session = created.session;
+  // Tighten the session JSONL immediately after creation (header may have been written now).
+  try {
+    if (initialSessionFile && existsSync(initialSessionFile)) chmodSync(initialSessionFile, 0o600);
+  } catch {
+    /* best effort; commander/delegates also chmod after prompt */
+  }
 
   // 4. Post-creation invariants.
   const activeTools = [...session.getActiveToolNames()].sort();

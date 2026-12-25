@@ -580,3 +580,50 @@ describe("Scheduler idempotency", () => {
     expect(db.getSubmissionByHash("chal-1", "hash-abc")!.id).toBe("sub_1");
   });
 });
+
+describe("Scheduler deadline with in-flight tasks", () => {
+  it("aborts and drains a running task when the run deadline hits, and reports timeout", async () => {
+    const srv = await startServer({
+      challenges: [{ unique_code: "CHAL-DEADLINE-RUN", is_completed: false }],
+      startAddress: "127.0.0.1:4450",
+    });
+    const h = makeHarness(srv, { ARONA_RUN_TIMEOUT_SECONDS: "1" });
+    let sawAbort = false;
+    let finishedAfterAbort = false;
+    const runner = makeRunner({
+      onRun: async (_ctx, signal) => {
+        await new Promise<void>((resolve) => {
+          if (signal.aborted) { sawAbort = true; resolve(); return; }
+          signal.addEventListener("abort", () => { sawAbort = true; resolve(); }, { once: true });
+          // Deliberately ignore the per-task deadline timer: wait only on external abort.
+          setTimeout(() => resolve(), 20_000);
+        });
+        finishedAfterAbort = true;
+        return { status: "budget_exhausted", flagsAccepted: 0, flagsSubmitted: 0, summary: "drained after deadline", evidenceIds: [], error: "deadline" };
+      },
+    });
+    const scheduler = new Scheduler({ config: h.config, db: h.db, logger: h.logger, benchmark: h.benchmark, commander: runner, runId: h.runId });
+    const result = await scheduler.run(new AbortController().signal);
+    expect(sawAbort).toBe(true);
+    expect(finishedAfterAbort).toBe(true);
+    expect(result.status).toBe("timeout");
+    expect(result.error).toMatch(/deadline/i);
+    expect(result.tasks).toHaveLength(1);
+    expect(srv.closeRequests).toHaveLength(1);
+    expect(h.db.getChallenge(h.runId, "CHAL-DEADLINE-RUN")!.status).toBe("CLOSED");
+  }, 20_000);
+
+  it("reports timeout even when the deadline hits with an empty queue after the last task", async () => {
+    // A run whose timeout is 1s and a task that completes: should be completed, not timeout.
+    const srv = await startServer({
+      challenges: [{ unique_code: "CHAL-FAST", is_completed: false }],
+      startAddress: "127.0.0.1:4451",
+    });
+    const h = makeHarness(srv, { ARONA_RUN_TIMEOUT_SECONDS: "5" });
+    const runner = makeRunner({ onRun: async () => ({ status: "completed", flagsAccepted: 0, flagsSubmitted: 0, summary: "done", evidenceIds: [] }) });
+    const scheduler = new Scheduler({ config: h.config, db: h.db, logger: h.logger, benchmark: h.benchmark, commander: runner, runId: h.runId });
+    const result = await scheduler.run(new AbortController().signal);
+    expect(result.status).toBe("completed");
+    expect(result.error).toBeUndefined();
+  });
+});

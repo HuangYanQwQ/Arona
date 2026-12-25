@@ -87,7 +87,7 @@ export function getPiVersion(): string {
   const fromPkg = readPackageVersion(packageRootFromRequire("@earendil-works/pi-coding-agent"));
   if (fromPkg) return fromPkg;
   try {
-    const out = execFileSync("pi", ["--version"], { timeout: 3000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+    const out = execFileSync("pi", ["--version"], { timeout: 3000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { PATH: process.env.PATH ?? "/usr/bin:/bin", LANG: "C.UTF-8" } });
     const m = out.match(/\d+\.\d+\.\d+/);
     if (m) return m[0];
   } catch {
@@ -215,7 +215,7 @@ export async function doctor(env: Env, args: string[], io: CliIo = DEFAULT_IO): 
   let piVersion = "unknown";
   if (piPresent) {
     try {
-      const out = execFileSync("pi", ["--version"], { timeout: 3000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      const out = execFileSync("pi", ["--version"], { timeout: 3000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], env: { PATH: lookupPath, LANG: "C.UTF-8" } });
       piVersion = sanitizeVersionLine(out) || "unknown";
     } catch {
       piVersion = "unavailable";

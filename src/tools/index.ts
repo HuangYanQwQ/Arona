@@ -8,7 +8,7 @@
  */
 import { Type } from "typebox";
 import type { ToolDefinition } from "@earendil-works/pi-coding-agent";
-import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync, unlinkSync } from "node:fs";
 import { createHash } from "node:crypto";
 import type { ToolBuildDeps } from "../contracts.js";
 import type {
@@ -335,6 +335,13 @@ export function createAronaBashTool(deps: ToolBuildDeps): ToolDefinition {
         } catch (e) {
           if (e instanceof QuotaError) {
             quotaExceeded = true;
+            // The full artifact was already written by arona-exec before quota was checked; unlink
+            // it so repeated over-quota commands cannot accumulate unaccounted files on disk.
+            try {
+              unlinkSync(artifactPath);
+            } catch {
+              /* best effort */
+            }
             return;
           }
         }
@@ -515,13 +522,15 @@ export function createRecordEvidenceTool(deps: ToolBuildDeps): ToolDefinition {
             }
             sourceId = sourceToolCallId;
           } else {
-            // Bind this record_evidence call itself so the file evidence traces to a tool call row.
+            // No prior tool call given: bind this record_evidence call itself so the file evidence
+            // traces to a tool call row. Bound ONLY after recordFile succeeds, and without copying
+            // the model-supplied path into a command-output-like summary.
             try {
               deps.evidence.bindToolCall({
                 challengeId: challenge.challengeId,
                 toolCallId,
                 toolName: "arona_record_evidence",
-                snippet: `file: ${relativePath}`,
+                snippet: "file evidence binding",
               });
             } catch {
               /* non-fatal: recordFile does not require the row */
@@ -793,7 +802,9 @@ export function createSubmitFlagTool(deps: ToolBuildDeps): ToolDefinition {
         const inferred = receipt.inferredResult;
         const safeMessage = truncateUtf8(scrubCandidate(redactor.redactString(message ?? ""), candidate), 1024);
         const hash = typeof receipt.candidateHash === "string" ? receipt.candidateHash : "";
-        const ok = inferred !== "gate_rejected" && inferred !== "duplicate";
+        // Only a confirmed acceptance is ok:true. Rejected, ambiguous, pending (not yet verified) and
+        // duplicate receipts must not read as success to the model.
+        const ok = inferred === "accepted";
         const data: JsonObject = {
           receipt_id: receipt.id,
           candidate_hash_prefix: hash.slice(0, 16),

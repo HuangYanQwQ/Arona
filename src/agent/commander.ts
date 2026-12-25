@@ -394,11 +394,16 @@ export class CommanderRunnerImpl implements CommanderRunner {
       tracker = trackSessionUsage(session, (ev: AgentSessionEvent) => {
         try {
           if (ev.type === "turn_end") {
+            budget.addTurn();
             if (budget.isHardExceeded()) triggerAbort("budget");
             else if (Date.now() >= ctx.deadlineMs) triggerAbort("budget");
           } else if (ev.type === "message_end") {
+            const msg = ev.message as { role?: string; stopReason?: string; errorMessage?: string; usage?: { input?: number; output?: number } };
+            if (msg.role === "assistant" && msg.usage) {
+              budget.addUsage(Math.max(0, msg.usage.input ?? 0), Math.max(0, msg.usage.output ?? 0));
+            }
             if (budget.isHardExceeded()) triggerAbort("budget");
-            const msg = ev.message as { role?: string; stopReason?: string; errorMessage?: string };
+            else if (Date.now() >= ctx.deadlineMs) triggerAbort("budget");
             if (msg.role === "assistant" && (msg.stopReason === "error" || msg.stopReason === "aborted")) {
               if (msg.stopReason === "aborted") {
                 // external or budget abort; keep flags

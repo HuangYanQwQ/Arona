@@ -216,6 +216,14 @@ export class Scheduler {
         await Promise.race([...taskPromises.values()]);
       }
 
+      // Deadline reached with tasks still in flight: abort them (their per-task timers are set
+      // to the same budget deadline, but the loop may exit first) and drain before writing results.
+      const deadlineHitWithRunning = !authFailure && taskPromises.size > 0;
+      if (deadlineHitWithRunning) {
+        abortController.abort();
+        await Promise.allSettled([...taskPromises.values()]);
+      }
+
       if (authFailure) {
         await Promise.allSettled([...taskPromises.values()]);
         db.finishRun(runId, "auth_failed");
@@ -245,7 +253,7 @@ export class Scheduler {
       }
 
       const timedOut = this.#now() >= runDeadline.deadlineMs - runDeadline.teardownReserveMs;
-      const status = timedOut && pendingQueue.length > 0 ? "timeout" : "completed";
+      const status = timedOut ? "timeout" : "completed";
       db.finishRun(runId, status);
       return {
         runId,
@@ -253,7 +261,14 @@ export class Scheduler {
         tasks: results,
         startedAt: startedAtIso,
         finishedAt: nowIso(),
-        ...(timedOut && pendingQueue.length > 0 ? { error: "run deadline reached with pending tasks" } : {}),
+        ...(timedOut
+          ? {
+              error:
+                pendingQueue.length > 0
+                  ? "run deadline reached with pending tasks"
+                  : "run deadline reached while a task was still running",
+            }
+          : {}),
         capacityBackoffCount: this.capacityBackoffCount,
       };
     } finally {

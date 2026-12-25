@@ -176,8 +176,22 @@ fn apply_rlimits(req: &ValidatedRequest, err_fd: RawFd) {
             child_fail(err_fd, STAGE_RLIMIT, e);
         }
     }
-    if let Err(e) = set_one(libc::RLIMIT_AS, req.rlimits.as_limit) {
-        child_fail(err_fd, STAGE_RLIMIT, e);
+}
+
+/// Apply RLIMIT_AS immediately before exec (after env/argv allocations) so a tight address-space
+/// limit cannot abort the Rust child during setup; failures still report RLIMIT_FAILED.
+fn apply_address_space_limit(req: &ValidatedRequest, err_fd: RawFd) {
+    let Some(v) = req.rlimits.as_limit else { return };
+    let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    if unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut cur) } != 0 {
+        child_fail(err_fd, STAGE_RLIMIT, io::Error::last_os_error().raw_os_error().unwrap_or(0));
+    }
+    if cur.rlim_max != libc::RLIM_INFINITY && (v as libc::rlim_t) > cur.rlim_max {
+        child_fail(err_fd, STAGE_RLIMIT, libc::EPERM);
+    }
+    let rl = libc::rlimit { rlim_cur: v as libc::rlim_t, rlim_max: v as libc::rlim_t };
+    if unsafe { libc::setrlimit(libc::RLIMIT_AS, &rl) } != 0 {
+        child_fail(err_fd, STAGE_RLIMIT, io::Error::last_os_error().raw_os_error().unwrap_or(0));
     }
 }
 
@@ -426,9 +440,14 @@ fn child_main(req: &ValidatedRequest, cwd_fd: RawFd, out_w: RawFd, err_w: RawFd,
     let mut arg_ptrs: Vec<*const libc::c_char> = arg_strings.iter().map(|s| s.as_ptr()).collect();
     arg_ptrs.push(std::ptr::null());
 
-    // Prevent setuid/file-capability elevation on the exec'd program (best effort; older
-    // kernels lacking the option just return EINVAL which we ignore).
-    let _ = sys::prctl_set(sys::PR_SET_NO_NEW_PRIVS, 1);
+    // Prevent setuid/file-capability elevation on the exec'd program. Fail closed: if the
+    // kernel refuses PR_SET_NO_NEW_PRIVS, do not exec a potentially leaking process.
+    if let Err(e) = sys::prctl_set(sys::PR_SET_NO_NEW_PRIVS, 1) {
+        child_fail(setup_fd, STAGE_EXEC, e);
+    }
+
+    // Apply RLIMIT_AS only after all Rust-side setup allocations, immediately before execve.
+    apply_address_space_limit(req, setup_fd);
 
     let errno = exec_target(&req.argv[0], req.env.get("PATH").map(|s| s.as_str()), &arg_ptrs, &env_ptrs);
     child_fail(setup_fd, STAGE_EXEC, errno);
@@ -758,7 +777,8 @@ pub fn run_request(req: &ValidatedRequest) -> (ExecResult, i32) {
             None
         }
         SetupOutcome::TimedOut => {
-            // Child hung before exec: SIGKILL it and report timeout.
+            // Child hung before exec: SIGKILL it and report timeout. Bound the wait for it to
+            // become reapable via kill_wait_until/Phase::KillWait so the main loop cannot spin.
             send_group_signal(pid, libc::SIGKILL, false);
             pre_terminated = Some(Instant::now());
             pre_killed = true;
@@ -803,7 +823,11 @@ pub fn run_request(req: &ValidatedRequest) -> (ExecResult, i32) {
     let timeout_deadline = started + Duration::from_millis(req.timeout_ms);
     let grace = Duration::from_millis(req.grace_ms);
     let mut phase = if let Some(t) = pre_terminated {
-        Phase::Terminating { deadline: t + grace }
+        if pre_killed {
+            Phase::KillWait { deadline: t + Duration::from_millis(KILL_WAIT_MS) }
+        } else {
+            Phase::Terminating { deadline: t + grace }
+        }
     } else {
         Phase::Running
     };
@@ -811,7 +835,11 @@ pub fn run_request(req: &ValidatedRequest) -> (ExecResult, i32) {
     let mut child_reaped = false;
     let mut wait_status: i32 = 0;
     let mut drain_deadline: Option<Instant> = None;
-    let mut kill_wait_until: Option<Instant> = None;
+    let mut kill_wait_until: Option<Instant> = if pre_killed {
+        pre_terminated.map(|t| t + Duration::from_millis(KILL_WAIT_MS))
+    } else {
+        None
+    };
     let mut terminate_sent = pre_terminated.is_some(); // SIGTERM sent to group by timeout/cancel
     let mut kill_sent = pre_killed; // SIGKILL sent to group
 

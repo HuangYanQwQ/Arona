@@ -149,15 +149,21 @@ describe("evidence service", () => {
     expect(ev.list(ctx.challengeId).length).toBe(1);
   });
 
-  it("recordFromToolCall without artifact falls back to result_summary", () => {
+  it("recordFromToolCall requires a real arona_bash output (artifact or hash), never evidence-tool rows", () => {
     env = makeEnv();
     const ctx = makeChallengeContext(env);
     const ev = createEvidenceService({ services: env.services });
+    // A bare bind with a summary but no artifact/hash cannot be promoted to evidence.
     ev.bindToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-sum", toolName: "arona_bash", snippet: "summary-only output" });
-    const rec = ev.recordFromToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-sum", kind: "command_output", confidence: "observed" });
-    expect(rec.snippet).toContain("summary-only output");
-    expect(rec.sha256).toBe(sha256Hex("summary-only output"));
-    const dup = ev.recordFromToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-sum", kind: "command_output", confidence: "observed" });
+    expect(() => ev.recordFromToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-sum", kind: "command_output", confidence: "observed" })).toThrowError(EvidenceError);
+    // The evidence tool's own call row can never back command_output/http/observation evidence.
+    ev.bindToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-ev", toolName: "arona_record_evidence", snippet: "file evidence binding" });
+    expect(() => ev.recordFromToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-ev", kind: "command_output", confidence: "observed" })).toThrowError(/must derive from an arona_bash/);
+    // A real arona_bash call with a hash (as bindToolCall records after exec) works and dedupes.
+    ev.bindToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-exec", toolName: "arona_bash", snippet: "exec output", sha256: sha256Hex("exec output") });
+    const rec = ev.recordFromToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-exec", kind: "command_output", confidence: "observed" });
+    expect(rec.snippet).toContain("exec output");
+    const dup = ev.recordFromToolCall({ challengeId: ctx.challengeId, toolCallId: "tc-exec", kind: "command_output", confidence: "observed" });
     expect(dup.id).toBe(rec.id);
   });
 

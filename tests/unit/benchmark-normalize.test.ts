@@ -83,6 +83,14 @@ describe("benchmark normalize", () => {
     expect(classifySubmitResponse({ result: { weird: 1 } }).outcome).toBe("ambiguous");
     expect(classifySubmitResponse({ ok: true }).outcome).toBe("accepted");
     expect(classifySubmitResponse({ message: "accepted!" }).outcome).toBe("accepted");
+    // Negations must never be classified as acceptance.
+    expect(classifySubmitResponse({ message: "not accepted" }).outcome).toBe("rejected");
+    expect(classifySubmitResponse({ message: "not the correct flag" }).outcome).toBe("rejected");
+    expect(classifySubmitResponse({ message: "candidate was not accepted" }).outcome).toBe("rejected");
+    expect(classifySubmitResponse({ message: "unsuccessful attempt" }).outcome).toBe("rejected");
+    expect(classifySubmitResponse({ message: "answer wrong, not accepted" }).outcome).toBe("rejected");
+    expect(classifySubmitResponse({ message: "flag was not found in database" }).outcome).toBe("rejected");
+    expect(classifySubmitResponse({ detail: "incorrect submission" }).outcome).toBe("rejected");
     expect(classifySubmitResponse(null).outcome).toBe("ambiguous");
     // explicit false
     expect(classifySubmitResponse({ correct: false }).outcome).toBe("rejected");

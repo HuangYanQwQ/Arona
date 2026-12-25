@@ -261,12 +261,17 @@ export function classifySubmitResponse(payload: unknown): { outcome: SubmitOutco
       return { outcome: "rejected", message: String(err["message"] ?? ""), raw };
     }
   }
-  // Message text hints
+  // Message text hints. Negations are checked FIRST and are deliberately broad, so phrases
+  // like "not accepted", "not correct", "unsuccessful", "denied", "mismatch" are never treated
+  // as acceptance by the narrower positive patterns below.
   const msg = pickString(inner, ["message", "msg", "detail", "reason"]);
   if (msg) {
     const s = msg.toLowerCase();
-    if (/wrong|incorrect|invalid|not the correct|rejected|failed/.test(s)) return { outcome: "rejected", message: msg, raw };
-    if (/correct|accepted|success|right/.test(s)) return { outcome: "accepted", message: msg, raw };
+    const negative =
+      /\bnot[\s_-]*(?:the[\s_-]*)?(?:correct|accepted|valid|right|successful|solved|ok|found|matched?)\b|\bincorrect\b|\bwrong\b|\binvalid\b|\bunsuccessful\b|\bunaccepted\b|\brejected\b|\bfailed\b|\bdenied\b|\bmismatch(?:ed)?\b|\bfalse\b/;
+    const positive = /\b(?:accepted|correct|success(?:ful)?|solved|passed|right)\b/;
+    if (negative.test(s)) return { outcome: "rejected", message: msg, raw };
+    if (positive.test(s)) return { outcome: "accepted", message: msg, raw };
   }
   // Explicit boolean false for "correct"
   if (inner["correct"] === false || inner["is_correct"] === false) return { outcome: "rejected", raw };

@@ -91,12 +91,14 @@ function sanitizeResponse(raw: unknown, candidate: string, redactor: Redactor): 
 function isExplicitAccepted(raw: JsonObject): boolean {
   const data = raw["data"];
   const inner: JsonObject = isPlainObject(data) ? (data as JsonObject) : raw;
-  for (const k of ["correct", "is_correct", "accepted"]) {
+  // Align with classifySubmitResponse explicit acceptance signals so anything classified
+  // accepted by the client is also accepted here instead of silently left pending.
+  for (const k of ["correct", "is_correct", "accepted", "success", "ok", "solved"]) {
     if (inner[k] === true) return true;
   }
   for (const k of ["status", "result", "verdict", "state"]) {
     const v = inner[k];
-    if (typeof v === "string" && ["accepted", "correct", "solved", "success", "passed", "right"].includes(v.trim().toLowerCase())) {
+    if (typeof v === "string" && ["accepted", "correct", "solved", "success", "passed", "right", "ok"].includes(v.trim().toLowerCase())) {
       return true;
     }
   }
@@ -156,6 +158,16 @@ function isValidEvidence(db: AronaServices["db"], challengeId: string, evidenceI
   if (typeof row.path === "string" && row.path.length > 0) return { ok: true };
   if (typeof row.sha256 === "string" && row.sha256.length > 0) return { ok: true };
   return { ok: false, reason: `evidence has no verifiable tool call or artifact: ${evidenceId.slice(0, MAX_ID_LEN_IN_MESSAGE)}` };
+}
+
+function isRetryablePending(row: SubmissionRow): boolean {
+  if (row.inferred_result !== "pending") return false;
+  try {
+    const parsed = JSON.parse(row.response_json) as Record<string, unknown>;
+    return parsed["retryable"] === true;
+  } catch {
+    return false;
+  }
 }
 
 function isPriorSubmission(row: SubmissionRow): boolean {
@@ -271,7 +283,7 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
 
       // ---------------- 3. duplicate gate (fast path, before any HTTP) ----------------
       const existingQuick = db.getSubmissionByHash(challengeId, hash);
-      if (existingQuick) {
+      if (existingQuick && !(existingQuick.inferred_result === "pending" && isRetryablePending(existingQuick))) {
         logger.info("submission duplicate suppressed", {
           challengeId,
           candidateHash: hash,
@@ -305,6 +317,12 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
       db.transaction(() => {
         const existing = db.getSubmissionByHash(challengeId, hash);
         if (existing) {
+          if (existing.inferred_result === "pending" && isRetryablePending(existing)) {
+            db.prepare("UPDATE submissions SET inferred_result = ?, response_json = ?, request_id = ?, created_at = ? WHERE challenge_id = ? AND candidate_hash = ?")
+              .run("pending", "{}", randomId("req_"), nowIso(), challengeId, hash);
+            claimedRow = db.getSubmissionByHash(challengeId, hash) as SubmissionRow;
+            return;
+          }
           duplicateRow = existing;
           return;
         }
@@ -393,7 +411,7 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
       } catch (e) {
         if (e instanceof AuthError) {
           // Fail-fast for scheduler: record pending (never rejected) and propagate.
-          const authBody = sanitizeResponse({ error: "auth_failed", status: e.status ?? null }, candidate, redactor);
+          const authBody = sanitizeResponse({ error: "auth_failed", status: e.status ?? null, retryable: true }, candidate, redactor);
           db.updateSubmissionResult(challengeId, hash, "pending", JSON.stringify(authBody));
           logger.warn("submission auth error propagated", {
             challengeId,
@@ -426,7 +444,7 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
           // Rate limit / capacity: not an answer verdict; leave pending for retry by caller.
           inferred = "pending";
           message = "benchmark capacity/rate limited; submission pending, caller may retry later";
-          responseJson = sanitizeResponse({ error: "capacity_unavailable", retryAfterMs: e.retryAfterMs ?? null }, candidate, redactor);
+          responseJson = sanitizeResponse({ error: "capacity_unavailable", retryAfterMs: e.retryAfterMs ?? null, retryable: true }, candidate, redactor);
         } else {
           inferred = "ambiguous";
           message = `submission outcome unknown (${e instanceof Error ? e.name : "error"})`;
