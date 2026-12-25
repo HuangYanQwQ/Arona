@@ -170,6 +170,9 @@ function placeholderish(v,   lv) {
   if (lv ~ /^(test|fake|fixture|mock|dummy|sample|synthetic|example)[-_]/) return 1
   if (lv ~ /^\$/) return 1
   if (lv ~ /^(set|missing|unset|none|empty|redacted)$/) return 1
+  # Identifier references (e.g. `BENCHMARK_TOKEN: BENCH_TOKEN` or `LLM_API_KEY: LLM_KEY`) are
+  # code symbols, not literal secrets: all-caps env-style names with no lowercase (check raw v).
+  if (v ~ /^[A-Z][A-Z0-9_]*$/) return 1
   return 0
 }
 function report(display, lineno, rule,   allow_display, i, sep) {
