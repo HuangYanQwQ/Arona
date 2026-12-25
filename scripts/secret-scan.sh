@@ -89,9 +89,9 @@ while [ "$#" -gt 0 ]; do
       SCAN_LABEL="${1#--label=}"; shift ;;
     --allowlist)
       [ "$#" -ge 2 ] || die "--allowlist requires a file"
-      ALLOWLIST="$2"; shift 2 ;;
+      ALLOWLIST="$2"; USE_ALLOWLIST=1; shift 2 ;;
     --allowlist=*)
-      ALLOWLIST="${1#--allowlist=}"; shift ;;
+      ALLOWLIST="${1#--allowlist=}"; USE_ALLOWLIST=1; shift ;;
     --no-allowlist)
       USE_ALLOWLIST=0; shift ;;
     -h|--help)
@@ -331,9 +331,17 @@ scan_text_files() { # args: strip-prefix label; then absolute file paths
     text_files+=("$f")
   done < <(printf '%s\0' "$@" | xargs -0 -r grep -IlZ '' 2>/dev/null || true)
   SCANNED=$((SCANNED + ${#text_files[@]}))
-  if [ "${#text_files[@]}" -gt 0 ]; then
-    run_awk awk "${ALLOW_ARGS[@]}" "${CUSTOM_ARGS[@]}" -v "forb1=$FORB1" -v "forb2=$FORB2" -v "label=$label" -v "strip=$strip" -v "emailflag=${EMAIL_FLAG:-1}" "$AWK_FILES" "${text_files[@]}"
-  fi
+  # Scan in batches so very large filesystems (container exports) never exceed ARG_MAX.
+  local batch_size=512 i start end n
+  n=${#text_files[@]}
+  i=0
+  while [ "$i" -lt "$n" ]; do
+    start=$i
+    end=$((i + batch_size))
+    local -a batch=("${text_files[@]:start:batch_size}")
+    run_awk awk "${ALLOW_ARGS[@]}" "${CUSTOM_ARGS[@]}" -v "forb1=$FORB1" -v "forb2=$FORB2" -v "label=$label" -v "strip=$strip" -v "emailflag=${EMAIL_FLAG:-1}" "$AWK_FILES" "${batch[@]}"
+    i=$end
+  done
 }
 
 IS_GIT=0
