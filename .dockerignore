@@ -9,10 +9,10 @@ crates/*/target
 tests
 coverage
 .arona
-state
-sessions
-logs
-runs
+/state
+/sessions
+/logs
+/runs
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
@@ -28,8 +28,8 @@ runs
 auth.json
 secrets*
 credentials*
-.tmp
-tmp
+/.tmp
+/tmp
 docs
 *.log
 

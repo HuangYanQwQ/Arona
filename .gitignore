@@ -15,12 +15,12 @@ auth.json
 credentials*
 secrets*
 
-# Runtime state, sessions, logs, reports
-.arona/
-state/
-sessions/
-logs/
-runs/
+# Runtime state, sessions, logs, reports (anchored to repo root so source dirs like src/state/ are tracked)
+/.arona/
+/state/
+/sessions/
+/logs/
+/runs/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
@@ -33,8 +33,8 @@ crates/*/target/
 crates/*/bin/
 
 # Tests & build scratch
-.tmp/
-tmp/
+/.tmp/
+/tmp/
 .DS_Store
 *.swp
 
