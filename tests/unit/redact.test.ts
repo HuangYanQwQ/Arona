@@ -27,6 +27,15 @@ describe("redactor", () => {
     expect((v as { nested: { apiKey: string } }).nested.apiKey).toBe(REDACTED);
   });
 
+  it("keeps numeric token counters but masks secret-shaped string values", () => {
+    const r = new Redactor();
+    const v = r.redactValue({ usage: { inputTokens: 12, outputTokens: 34, token: "literal-secret" }, totalTokens: 46 });
+    expect((v as { usage: { inputTokens: number; outputTokens: number; token: string }; totalTokens: number }).usage.inputTokens).toBe(12);
+    expect((v as { usage: { outputTokens: number } }).usage.outputTokens).toBe(34);
+    expect((v as { totalTokens: number }).totalTokens).toBe(46);
+    expect((v as { usage: { token: string } }).usage.token).toBe(REDACTED);
+  });
+
   it("does not scrub short strings", () => {
     const r = new Redactor();
     r.registerSecret("ab");
