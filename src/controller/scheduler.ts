@@ -101,14 +101,17 @@ export class Scheduler {
     const { config, db, logger, benchmark, runId } = this.#deps;
     const startedAtIso = nowIso();
     const runDeadline = computeRunDeadline(this.#now(), config.runtime.runTimeoutSeconds, 30);
-    db.createRun(runId, {
-      taskConcurrency: config.runtime.taskConcurrency,
-      specialistConcurrency: config.runtime.specialistConcurrency,
-      modelConcurrency: config.runtime.modelConcurrency,
-      runTimeoutSeconds: config.runtime.runTimeoutSeconds,
-      apiPrefix: config.benchmark.apiPrefix,
-      stateDir: config.runtime.stateDir,
-    });
+    // Restart/reload recovery: reuse an existing run row for the same runId instead of failing.
+    if (!db.getRun(runId)) {
+      db.createRun(runId, {
+        taskConcurrency: config.runtime.taskConcurrency,
+        specialistConcurrency: config.runtime.specialistConcurrency,
+        modelConcurrency: config.runtime.modelConcurrency,
+        runTimeoutSeconds: config.runtime.runTimeoutSeconds,
+        apiPrefix: config.benchmark.apiPrefix,
+        stateDir: config.runtime.stateDir,
+      });
+    }
 
     const onAbort = (): void => {
       this.aborted = true;
@@ -275,6 +278,8 @@ export class Scheduler {
     startAttempts.set(code, attempt);
 
     let workspace: WorkspaceLayout | undefined;
+    let claimed = false;
+    let containerStarted = false;
     try {
       // Atomic slot claim. Only one scheduler instance may own the challenge.
       db.upsertChallenge(runId, code, challenge.rawPublic, challenge.flagsTotal, challenge.flagsCorrect);
@@ -283,6 +288,7 @@ export class Scheduler {
         results.push({ uniqueCode: code, status: "skipped", flagsAccepted: 0, flagsSubmitted: 0, summary: "already claimed" });
         return;
       }
+      claimed = true;
 
       // Start with capacity/backoff handling; CapacityUnavailable from client already retried some.
       let start;
@@ -365,6 +371,7 @@ export class Scheduler {
       }
 
       db.updateChallengeStatus(runId, code, "ACTIVE", { addresses: start.addresses });
+      containerStarted = true;
 
       const pendingCount = 1 + pendingQueue.length;
       const budget: TaskBudget = allocateTaskBudget(runDeadline, this.#now(), pendingCount, {
@@ -429,9 +436,10 @@ export class Scheduler {
         results.push({ uniqueCode: code, status: "failed", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error });
       }
     } finally {
-      // Always try close for challenges we started (if CLOSED not already recorded).
-      const row = db.getChallenge(runId, code);
-      if (row && ["ACTIVE", "COMPLETED", "BUDGET_EXHAUSTED", "FAILED_RETRYABLE", "FAILED_TERMINAL", "CLOSING"].includes(row.status)) {
+      // Only close challenges whose container this claim actually started: a skipped duplicate claim
+      // must never close another scheduler instance's LIVE challenge, and a start that failed
+      // (capacity/auth/contract) never produced a container to release.
+      if (containerStarted) {
         db.updateChallengeStatus(runId, code, "CLOSING");
         const closeRes = await benchmark.closeChallenge(code, undefined).catch((e: unknown) => ({ ok: false, error: e instanceof Error ? e.message : String(e) }));
         if (closeRes.ok) {
@@ -441,10 +449,12 @@ export class Scheduler {
           logger.warn("challenge close failed", { challenge: code, error: closeRes.error });
         }
       }
-      try {
-        await this.#deps.commander.cleanup(this.#getChallengeId(code));
-      } catch (e) {
-        logger.warn("commander cleanup failed", { challenge: code, error: e instanceof Error ? e.message : String(e) });
+      if (claimed) {
+        try {
+          await this.#deps.commander.cleanup(this.#getChallengeId(code));
+        } catch (e) {
+          logger.warn("commander cleanup failed", { challenge: code, error: e instanceof Error ? e.message : String(e) });
+        }
       }
       this.#activeCount -= 1;
     }
