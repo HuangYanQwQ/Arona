@@ -32,3 +32,6 @@ credentials*
 tmp
 docs
 *.log
+
+.workpile
+.scratch

@@ -37,3 +37,9 @@ crates/*/bin/
 tmp/
 .DS_Store
 *.swp
+
+# Parallel worker sandboxes and scratch
+.workpile/
+.scratch/
+release/
+LEAD_REVIEW_NOTES.md.local
