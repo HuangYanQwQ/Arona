@@ -53,6 +53,9 @@ export class BenchmarkClient {
   readonly #random: () => number;
   readonly #userAgent: string;
   activePrefix: string;
+  /** Set during prefix probing when the configured base URL already embeds the prefix. */
+  baseUrlOverride: string | undefined;
+  rootBaseOverride = false;
 
   constructor(opts: BenchmarkClientOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
@@ -71,9 +74,17 @@ export class BenchmarkClient {
 
   /** Build a URL strictly from base + prefix + fixed path/query. */
   buildUrl(pathSuffix: string, query?: Record<string, string>): string {
-    const base = new URL(this.baseUrl);
+    const base = new URL(this.baseUrlOverride ?? this.baseUrl);
     const prefix = this.activePrefix.replace(/\/+$/, "");
-    const fullPath = `${base.pathname.replace(/\/+$/, "")}${prefix}${pathSuffix}`;
+    const basePath = base.pathname.replace(/\/+$/, "");
+    // Idempotent: if the configured base URL already carries the prefix path (common when the
+    // platform injects `https://host/openapi/v1`), do not duplicate it.
+    let fullPath: string;
+    if (prefix && (basePath === prefix || basePath.endsWith(prefix))) {
+      fullPath = `${basePath}${pathSuffix}`;
+    } else {
+      fullPath = `${basePath}${prefix}${pathSuffix}`;
+    }
     const u = new URL(`${base.protocol}//${base.host}${fullPath}`);
     if (query) {
       for (const [k, v] of Object.entries(query)) u.searchParams.set(k, v);
@@ -236,13 +247,36 @@ export class BenchmarkClient {
 
   /** Ordered prefix candidates: configured prefix, /openapi/v2, /openapi. Probe read-only via list. */
   async probePrefix(signal?: AbortSignal): Promise<{ ok: boolean; prefix?: string; results: PrefixProbeResult[] }> {
+    const baseUrl = new URL(this.baseUrl);
+    const basePath = baseUrl.pathname.replace(/\/+$/, "");
     const candidates: string[] = [];
-    for (const p of [this.apiPrefix, "/openapi/v2", "/openapi"].map((x) => x.replace(/\/+$/, "") || "/")) {
+    // When the base URL already includes the API prefix (e.g. platform injects
+    // `https://host/openapi/v1`), the effective prefix is "" (no extra path) and fallbacks
+    // relative to the host root must replace the base path.
+    const rootBased = Boolean(basePath) && (basePath === this.apiPrefix.replace(/\/+$/, "") || basePath.endsWith(this.apiPrefix.replace(/\/+$/, "")));
+    const ordered = rootBased ? ["", "/openapi/v2", "/openapi"] : [this.apiPrefix, "/openapi/v2", "/openapi"];
+    for (const p of ordered.map((x) => x.replace(/\/+$/, ""))) {
       if (!candidates.includes(p)) candidates.push(p);
     }
+    // If root-based fallbacks are needed, build URLs against the base host root.
+    const originalBaseUrl = this.baseUrl;
+    const applyBaseForPrefix = (prefix: string): void => {
+      if (rootBased && prefix !== "") {
+        // Rebuild baseUrl without the prefix path segment so buildUrl appends the fallback prefix.
+        const host = `${baseUrl.protocol}//${baseUrl.host}`;
+        this.baseUrlOverride = host;
+        this.activePrefix = prefix;
+        this.rootBaseOverride = true;
+      } else {
+        this.baseUrlOverride = undefined;
+        this.rootBaseOverride = false;
+        this.activePrefix = prefix;
+      }
+    };
     const results: PrefixProbeResult[] = [];
+    const prevBaseUrl = this.baseUrl;
     for (const prefix of candidates) {
-      this.activePrefix = prefix;
+      applyBaseForPrefix(prefix);
       try {
         const resp = await this.#rawRequest("GET", this.buildUrl("/challenges"));
         if (resp.status >= 200 && resp.status < 300) {
@@ -283,7 +317,10 @@ export class BenchmarkClient {
       }
     }
     // Restore configured prefix if none worked; caller stops submission.
+    this.rootBaseOverride = false;
+    this.baseUrlOverride = undefined;
     this.activePrefix = this.apiPrefix;
+    void prevBaseUrl; void originalBaseUrl; void basePath;
     return { ok: false, results };
   }
 

@@ -464,3 +464,51 @@ describe("BenchmarkClient response size cap", () => {
     expect(srv.submitRequests).toHaveLength(1);
   });
 });
+
+describe("BenchmarkClient base URL embedding prefix", () => {
+  it("does not duplicate /openapi/v1 when base URL already ends with it", async () => {
+    const srv = await server({ prefix: "/openapi/v1", challenges: [...V1_CHALLENGES] });
+    const c = new BenchmarkClient({
+      baseUrl: `${srv.url}/openapi/v1`,
+      token: fakeToken(FIXTURE_TOKEN),
+      apiPrefix: "/openapi/v1",
+      requestTimeoutMs: 5000,
+      retryBaseMs: 1,
+      maxRetries: 0,
+      random: () => 0,
+      sleep: async () => {},
+    });
+    const probe = await c.probePrefix();
+    expect(probe.ok).toBe(true);
+    expect(probe.prefix).toBe("");
+    const list = await c.listChallenges();
+    expect(list.challenges.length).toBeGreaterThan(0);
+    expect(srv.requests[0]!.path).toBe("/openapi/v1/challenges");
+  });
+
+  it("falls back to root-based /openapi/v2 or /openapi when embedded prefix is 404", async () => {
+    const srv = await server({ prefix: "/openapi/v1" });
+    const calls: string[] = [];
+    const fakeFetch = (async (url: string) => {
+      calls.push(new URL(url).pathname);
+      if (calls.length === 1) return new Response("{}", { status: 404 });
+      return new Response(JSON.stringify([{ unique_code: "X", is_completed: false }]), { status: 200, headers: { "content-type": "application/json" } });
+    }) as unknown as typeof fetch;
+    const c = new BenchmarkClient({
+      baseUrl: `${srv.url}/openapi/v1`,
+      token: fakeToken(FIXTURE_TOKEN),
+      apiPrefix: "/openapi/v1",
+      requestTimeoutMs: 5000,
+      retryBaseMs: 1,
+      maxRetries: 0,
+      random: () => 0,
+      sleep: async () => {},
+      fetchImpl: fakeFetch,
+    });
+    const probe = await c.probePrefix();
+    expect(probe.ok).toBe(true);
+    expect(probe.prefix).toBe("/openapi/v2");
+    expect(calls[0]).toBe("/openapi/v1/challenges");
+    expect(calls[1]).toBe("/openapi/v2/challenges");
+  });
+});
