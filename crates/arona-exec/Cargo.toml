@@ -1,0 +1,23 @@
+[package]
+name = "arona-exec"
+version = "0.1.0"
+edition = "2021"
+description = "Arona privileged process executor: UID drop, clean env, rlimits, process-group timeout, output caps"
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "arona-exec"
+path = "src/main.rs"
+
+[dependencies]
+libc = "=0.2.192"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
