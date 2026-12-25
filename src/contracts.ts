@@ -75,6 +75,8 @@ export interface CommanderRunner {
   runChallenge(ctx: ChallengeContext, signal: AbortSignal): Promise<CommanderOutcome>;
   /** Cancel/flush all resources for a challenge (idempotent). */
   cleanup(challengeId: string): Promise<void>;
+  /** Dispose shared runtime (model runtime, executors); called once at run end. */
+  dispose?(): Promise<void>;
 }
 
 /** Thin Node-side wrapper around the Rust arona-exec binary. */
@@ -93,6 +95,14 @@ export interface EvidenceService {
     extraSnippet?: string;
   }): EvidenceRecordLike;
   recordFile(input: { challengeId: string; toolCallId: string; workspace: WorkspaceLayout; relativePath: string; confidence?: "observed" | "verified" | "hypothesis" }): EvidenceRecordLike;
+  /**
+   * Bind evidence to an ALREADY-RECORDED tool call (by toolCallId): derives the snippet/hash
+   * from the persisted output artifact (root-only logs) — the model cannot fabricate text.
+   * kind: command_output | http | observation all derive from the tool call's stored output.
+   */
+  recordFromToolCall(input: { challengeId: string; toolCallId: string; kind: "command_output" | "http" | "observation"; confidence: "observed" | "verified" | "hypothesis"; note?: string }): EvidenceRecordLike;
+  /** Register a tool call id -> stored output artifact mapping (supervisor-side, before the model calls record_evidence). */
+  bindToolCall(input: { challengeId: string; toolCallId: string; artifactPath?: string; sha256?: string; snippet?: string; toolName: string }): void;
   list(challengeId: string): EvidenceRecordLike[];
   get(challengeId: string, evidenceId: string): EvidenceRecordLike | undefined;
 }
@@ -169,6 +179,8 @@ export interface ToolBuildDeps {
   delegate?: DelegateManager;
   /** Commander callback used by arona_task_finish to signal intent to stop. */
   onFinish?: (input: { status: "completed" | "budget_exhausted" | "failed"; summary: string }) => void;
+  /** Optional hook to inspect/record every tool event (toolCallId -> exec result) for evidence binding. */
+  onToolEvent?: (event: { type: "start" | "end"; toolCallId: string; toolName: string; args?: unknown; isError?: boolean }) => void;
   /** Optional status getter for arona_task_status. */
   getStatus?: () => { status: string; flagsAccepted: number; flagsSubmitted: number; turns: number; remainingMs: number };
 }

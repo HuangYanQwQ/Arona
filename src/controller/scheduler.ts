@@ -114,10 +114,21 @@ export class Scheduler {
       this.aborted = true;
     };
     signal.addEventListener("abort", onAbort, { once: true });
+    let tasksSignalCleanup: (() => void) | undefined;
 
     try {
       // Prefix probe (read-only list) with fallback candidates.
-      const probe = await benchmark.probePrefix(signal);
+      let probe;
+      try {
+        probe = await benchmark.probePrefix(signal);
+      } catch (e) {
+        if (e instanceof AuthError) {
+          db.finishRun(runId, "auth_failed");
+          return { runId, status: "auth_failed", tasks: [], startedAt: startedAtIso, finishedAt: nowIso(), error: "auth failed", capacityBackoffCount: this.capacityBackoffCount };
+        }
+        db.finishRun(runId, "failed");
+        return { runId, status: "failed", tasks: [], startedAt: startedAtIso, finishedAt: nowIso(), error: e instanceof Error ? e.name : "probe failed", capacityBackoffCount: this.capacityBackoffCount };
+      }
       if (!probe.ok) {
         db.finishRun(runId, "prefix_unavailable");
         return {
@@ -151,6 +162,13 @@ export class Scheduler {
 
       const results: ScheduledTaskResult[] = [];
       const taskPromises = new Map<string, Promise<void>>();
+      let authFailure: AuthError | undefined;
+      // Internal abort controller: combined with the caller's signal; auth failure aborts siblings.
+      const abortController = new AbortController();
+      const onCallerAbort = (): void => abortController.abort();
+      if (signal.aborted) abortController.abort();
+      else signal.addEventListener("abort", onCallerAbort, { once: true });
+      tasksSignalCleanup = (): void => signal.removeEventListener("abort", onCallerAbort);
       const capacityRetries = new Map<string, number>();
       const startAttempts = new Map<string, number>();
       let challengeIndex = 0;
@@ -158,8 +176,9 @@ export class Scheduler {
       // Skip already-completed ones.
       const pendingQueue: NormalizedChallenge[] = allChallenges.filter((c) => !c.isCompleted);
 
+      const abortSignal = (): AbortSignal => abortController.signal;
       const runStatusForTask = async (challenge: NormalizedChallenge, slotIndex: number): Promise<void> => {
-        await this.#runOne(challenge, runDeadline, results, capacityRetries, startAttempts, pendingQueue, signal);
+        await this.#runOne(challenge, runDeadline, results, capacityRetries, startAttempts, pendingQueue, abortSignal());
       };
 
       // Main loop: launch up to concurrency, wait for slots.
@@ -174,6 +193,12 @@ export class Scheduler {
           const ch = pendingQueue.shift()!;
           const slotIdx = challengeIndex++;
           const p = runStatusForTask(ch, slotIdx).catch((err: unknown) => {
+            if (err instanceof AuthError) {
+              authFailure = err;
+              this.aborted = true; // stop launching new tasks; existing tasks are aborted via signal below
+              abortController.abort();
+              return;
+            }
             logger.error("task runner threw", { challenge: ch.uniqueCode, error: err instanceof Error ? err.message : String(err) });
           });
           const key = `${ch.uniqueCode}#${slotIdx}`;
@@ -186,6 +211,20 @@ export class Scheduler {
         if (taskPromises.size === 0) break;
         // Wait for any task to complete.
         await Promise.race([...taskPromises.values()]);
+      }
+
+      if (authFailure) {
+        await Promise.allSettled([...taskPromises.values()]);
+        db.finishRun(runId, "auth_failed");
+        return {
+          runId,
+          status: "auth_failed",
+          tasks: results,
+          startedAt: startedAtIso,
+          finishedAt: nowIso(),
+          error: "auth failed",
+          capacityBackoffCount: this.capacityBackoffCount,
+        };
       }
 
       if (this.aborted || signal.aborted) {
@@ -216,6 +255,7 @@ export class Scheduler {
       };
     } finally {
       signal.removeEventListener("abort", onAbort);
+      tasksSignalCleanup?.();
     }
   }
 
@@ -377,6 +417,7 @@ export class Scheduler {
       if (finalStatus === "failed" && outcome.error === "AuthError") {
         db.updateChallengeStatus(runId, code, "FAILED_TERMINAL", { error: outcome.error });
         results.push({ uniqueCode: code, status: "failed", flagsAccepted: 0, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error });
+        throw new AuthError(401);
       } else if (finalStatus === "completed") {
         db.updateChallengeStatus(runId, code, "COMPLETED");
         results.push({ uniqueCode: code, status: "completed", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary });
