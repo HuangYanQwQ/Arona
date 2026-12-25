@@ -25,6 +25,13 @@ die() { printf '[eval-v1] ERROR: %s\n' "$*" >&2; exit 1; }
 [ -n "${LLM_API_KEY:-}" ] || die "LLM_API_KEY is not set"
 [ -n "${LLM_MODEL:-}" ] || die "LLM_MODEL is not set"
 
+# Optional: bring up the challenge VPN from ARONA_VPN_PROFILE=<file.ovpn> (never printed).
+if [ -n "${ARONA_VPN_PROFILE:-}" ]; then
+  log "bringing up VPN from ARONA_VPN_PROFILE (profile contents never printed)..."
+  bash "$ROOT/scripts/vpn-up.sh" "$ARONA_VPN_PROFILE" ${ARONA_VPN_ROUTES_FILE:+--routes-file "$ARONA_VPN_ROUTES_FILE"} || die "VPN could not be established"
+  log "VPN status:"; bash "$ROOT/scripts/vpn-up.sh" status 2>&1 | sed 's/^/[vpn-up] /' >&2 || true
+fi
+
 ARONA_CMD_DEFAULT="node $ROOT/dist/index.js"
 
 # In hosted mode Arona must not try to start a container the SDK already started; the driver
