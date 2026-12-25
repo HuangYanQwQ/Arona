@@ -6,20 +6,21 @@
 
 ## 1. 总体结论
 
-**目标进行中。** M0 开工门禁已通过（网络/模型 endpoint/Docker/SSH 可用）；核心骨架（config/redactor/SQLite/benchmark client/scheduler/budgets）已提交。
-**当前证据等级：** `LOCAL_MOCK_PASS`（部分）、`LIVE_MODEL_SMOKE_PASS`（endpoint 直连探针）。还需：Pi Agent 集成、Rust `arona-exec`、六域工具层、镜像构建与检查、真实模型烟测、GitHub 推送。
+**目标基本交付，剩余外部阻塞 2 项。** M0–M3 与 GitHub 推送已完成：TypeScript 控制面 + Pi 1.11.0 嵌入 Agent + Rust `arona-exec` + 六域工具镜像 + 真实模型 smoke + 全量本地测试 + secret scan + 镜像检查均通过（详见 §8）。未完成：真实 Tsecbench v2 平台运行（`BENCHMARK_*` 未注入）、GitHub Release 资产上传（环境无 `GH_TOKEN`）；正式平台 `LLM_API_KEY` 仍 revoked（smoke 用进程环境 override）。
+
+**当前证据等级：** `LOCAL_MOCK_PASS`、`LIVE_MODEL_PASS`（进程环境 override smoke）、`DOCKER_BUILD_PASS`、`PLATFORM_E2E_PASS` = **BLOCKED**（无平台注入）。
 
 | 项 | 当前值 |
 |---|---|
-| Goal status | active |
-| Project code | **M0 + 核心骨架已实现**（`src/config.ts`、`logger.ts`、`state/*`、`benchmark/*`、`controller/{budgets,scheduler}.ts`） |
-| Git repository | 已初始化 `main`；基线 `851563b` + 核心骨架 `8ec21fe`；remote `https://github.com/HuangYanQwQ/Arona.git` 尚未推送（仓库为空仓库，SSH 认证 `HuangYanQwQ` 已验证） |
-| Unit tests | 3 个文件 18 用例通过（config/redact/db）；其余待补 |
-| Rust tools | 未创建、未构建 |
-| Dockerfile/image | 未创建、未构建 |
-| Live model smoke | **endpoint 可达（实测见 §3）**；Pi SDK mock SSE 烟测通过；真实模型 Pi session 烟测待做 |
-| Tsecbench v2 live run | 未运行（`BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 当前环境 `MISSING`） |
-| GitHub remote/release | SSH 可认证 `HuangYanQwQ`；仓库为空；**未推送** |
+| Goal status | active（仅剩外部阻塞：平台变量 + GH_TOKEN） |
+| Project code | 已完成（`src/` TS 控制面、`crates/arona-exec` Rust、`skills/` 11 skills、`deploy/Dockerfile`） |
+| Git repository | `main` @ `c25f3b7`，已推送 `https://github.com/HuangYanQwQ/Arona.git`；历史已重写移除 `.workpile`；tag `v0.1.0` 已推送 |
+| Unit tests | `vitest` 23 files / 207 tests passed；`cargo test` 27 passed；Rust root 集成 41/41 |
+| Rust tools | `crates/arona-exec` 已构建（430,232 bytes release）、clippy clean、root Docker 41 项通过 |
+| Dockerfile/image | `deploy/Dockerfile` 已构建 `arona:local` = 2,799,520,704 bytes；`image-check.sh` 8/8 PASS |
+| Live model smoke | `LIVE_MODEL_PASS`（`scripts/live-model-smoke.mjs` exit 0, ok:true, vision=Red, tool call OK, leak=false；进程环境 override，正式运行需有效平台 key） |
+| Tsecbench v2 live run | **BLOCKED**（`BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 当前环境 `MISSING`） |
+| GitHub remote/release | main+tag 已推送；**Release 资产上传 BLOCKED（无 GH_TOKEN）**；本地 `release/0.1.0/` + SHA256SUMS 已备好 |
 
 ## 2. M0 开工门禁实测（2026-12-25）
 
