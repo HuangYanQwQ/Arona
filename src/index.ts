@@ -9,7 +9,6 @@
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { accessSync, chmodSync, constants, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { checkEnv, loadConfig, ConfigError, type AronaConfig, type Env, type EnvStatus } from "./config.js";
@@ -63,14 +62,36 @@ const PRESENT_ONLY_COMMANDS = [
   "proxychains4", "redis-cli", "mysql", "psql", "smbclient", "aws", "kubectl",
 ];
 
+/**
+ * Resolve a package's root directory without relying on ESM `require.resolve` conditions
+ * (the Pi package's `exports` map has no `require` condition, so createRequire().resolve fails
+ * with ERR_PACKAGE_PATH_NOT_EXPORTED). Walk up from this module and from cwd looking for
+ * `<dir>/node_modules/<name>/package.json`; works from dist/ and from src/ under tsx alike.
+ */
 function packageRootFromRequire(moduleName: string): string | undefined {
+  const starts = new Set<string>();
   try {
-    const req = createRequire(import.meta.url);
-    const resolved = req.resolve(moduleName);
-    return dirname(dirname(resolved));
+    starts.add(dirname(fileURLToPath(import.meta.url)));
   } catch {
-    return undefined;
+    /* tsx/cjs shim without file URL */
   }
+  starts.add(process.cwd());
+  for (const start of starts) {
+    let dir = resolve(start);
+    for (;;) {
+      const candidate = join(dir, "node_modules", moduleName, "package.json");
+      try {
+        accessSync(candidate, constants.R_OK);
+        return join(dir, "node_modules", moduleName);
+      } catch {
+        /* keep walking up */
+      }
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return undefined;
 }
 
 function readPackageVersion(dir: string | undefined): string | undefined {
