@@ -1,0 +1,39 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+
+# Secrets & runtime env (only .env.example is tracked)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+auth.json
+credentials*
+secrets*
+
+# Runtime state, sessions, logs, reports
+.arona/
+state/
+sessions/
+logs/
+runs/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.jsonl
+
+# Rust build output
+target/
+crates/*/target/
+crates/*/bin/
+
+# Tests & build scratch
+.tmp/
+tmp/
+.DS_Store
+*.swp
