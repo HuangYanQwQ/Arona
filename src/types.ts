@@ -102,6 +102,10 @@ export interface ExecRequest {
   timeoutMs: number;
   maxOutputBytes: number;
   maxFileBytes: number;
+  /** Optional root-owned directory where full stdout/stderr logs are saved (0600). */
+  outputDir?: string;
+  /** Grace period between SIGTERM and SIGKILL for the process group (ms). Default 2000. */
+  graceMs?: number;
   rlimits?: {
     nofile?: number;
     nproc?: number;
@@ -127,8 +131,11 @@ export interface ExecResult {
   stderrBytes: number;
   stdoutArtifact?: string;
   stderrArtifact?: string;
+  /** Artifact ids recorded by supervisor (never raw root paths exposed to the model). */
   error?: string;
   errorCode?: string;
+  /** Optional tool-visible artifact ids when outputDir was supplied. */
+  artifacts?: Array<{ stream: "stdout" | "stderr"; id: string; path: string; bytes: number; truncated: boolean }>;
 }
 
 export type DelegateRole = SpecialistRole;

@@ -196,7 +196,7 @@ export function loadConfig(env: Env, redactor: Redactor = defaultRedactor): Aron
 
   const toolUidMin = parseIntStrict("ARONA_TOOL_UID_MIN", env.ARONA_TOOL_UID_MIN, 20_000, 2_000, 65_000);
   const toolUidMax = parseIntStrict("ARONA_TOOL_UID_MAX", env.ARONA_TOOL_UID_MAX, 29_999, toolUidMin, 65_000);
-  const toolUid = parseIntStrict("ARONA_TOOL_UID", env.ARONA_TOOL_UID, 10_002, 2_000, 65_000);
+  const toolUid = parseIntStrict("ARONA_TOOL_UID", env.ARONA_TOOL_UID, toolUidMin + 1, 2_000, 65_000);
   const toolGid = parseIntStrict("ARONA_TOOL_GID", env.ARONA_TOOL_GID, toolUid, 2_000, 65_000);
   const allowNonRootDev = env.ARONA_ALLOW_NONROOT_DEV === "1";
 

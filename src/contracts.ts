@@ -18,6 +18,7 @@ import type {
   NormalizedChallenge,
   SubmissionReceipt,
   SubmitFlagInput,
+  SpecialistRole,
 } from "./types.js";
 
 export interface WorkspaceLayout {
@@ -131,5 +132,70 @@ export interface StorageManager {
   /** Clean oldest non-evidence transient files when over threshold. */
   gc(): number;
 }
+
+/**
+ * Delegate job manager contract. Implemented by the agent layer (commander owns it),
+ * consumed by the tool layer's `arona_delegate` / `arona_delegate_wait` definitions.
+ */
+export interface DelegateManager {
+  enqueue(input: { role: SpecialistRole; task: string; contextHint?: string }): Promise<{ jobId: string; status: string }>;
+  wait(jobId: string, timeoutMs?: number, signal?: AbortSignal): Promise<DelegateWaitResult>;
+}
+
+export interface DelegateWaitResult {
+  jobId: string;
+  status: "queued" | "running" | "done" | "failed" | "cancelled" | "unknown";
+  summary?: string;
+  evidenceIds?: string[];
+  result?: JsonObject;
+  error?: string;
+}
+
+/**
+ * Dependencies passed by the agent layer to `src/tools/index.ts#buildTools`.
+ * The tool layer must NOT import the agent layer; it only uses this contract.
+ */
+export interface ToolBuildDeps {
+  services: AronaServices;
+  challenge: ChallengeContext;
+  executor: ExecRunner;
+  evidence: EvidenceService;
+  submission: SubmissionGate;
+  storage: StorageManager;
+  /** Commander sees delegate + submit + task_finish; specialist never does. */
+  role: "commander" | "specialist";
+  sessionId: string;
+  /** Present only for role === "commander". */
+  delegate?: DelegateManager;
+  /** Commander callback used by arona_task_finish to signal intent to stop. */
+  onFinish?: (input: { status: "completed" | "budget_exhausted" | "failed"; summary: string }) => void;
+  /** Optional status getter for arona_task_status. */
+  getStatus?: () => { status: string; flagsAccepted: number; flagsSubmitted: number; turns: number; remainingMs: number };
+}
+
+/**
+ * Pinned tool-layer exports (src/tools/index.ts):
+ *   export function buildTools(deps: ToolBuildDeps): ToolDefinition[]  // Pi SDK ToolDefinition
+ *   export const COMMANDER_TOOL_NAMES / SPECIALIST_TOOL_NAMES
+ *   export function toolResultJson(r: AronaToolResult): string
+ *
+ * Pinned tool-layer factory exports:
+ *   src/tools/exec.ts        export function createExecRunner(opts: { binaryPath: string; config: AronaConfig; logger: Logger; allowNonRootDev?: boolean }): ExecRunner
+ *   src/tools/evidence.ts    export function createEvidenceService(deps: { services: AronaServices; }): EvidenceService
+ *   src/state/artifacts.ts   export function createStorageManager(deps: { services: AronaServices; }): StorageManager
+ *   src/controller/submission.ts export function createSubmissionGate(deps: { services: AronaServices; evidence?: EvidenceService; verifierRequired?: boolean; maxSubmissionsPerTask?: number }): SubmissionGate
+ *   src/controller/report.ts export function buildRunReport(db: AronaDb, runId: string, extra?: JsonObject): JsonObject
+ *
+ * Pinned agent-layer exports (src/agent/index.ts):
+ *   export async function createAronaModelRuntime(config: AronaConfig, opts?: { redactor?: Redactor }): Promise<{ runtime: ModelRuntime; model: Model<any>; dispose(): Promise<void> }>
+ *   export function createCommanderRunner(deps: { services: AronaServices; config: AronaConfig; logger: Logger; toolFactory?: (deps: ToolBuildDeps) => ToolDefinition[] }): CommanderRunner
+ *
+ * Names of tools exposed to the model:
+ *   commander: arona_bash, arona_read, arona_write, arona_edit, arona_ls, arona_grep,
+ *              arona_record_evidence, arona_list_evidence, arona_submit_flag,
+ *              arona_task_status, arona_task_finish, arona_delegate, arona_delegate_wait
+ *   specialist: arona_bash, arona_read, arona_write, arona_edit, arona_ls, arona_grep,
+ *              arona_record_evidence, arona_list_evidence, arona_task_status
+ */
 
 export type { DelegateRole, JsonObject, JsonValue, AronaToolResult };

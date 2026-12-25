@@ -27,7 +27,7 @@ describe("config loading", () => {
     expect(cfg.runtime.perTaskStorageMb).toBe(512);
     expect(cfg.runtime.totalStorageMb).toBe(12288);
     expect(cfg.runtime.stateDir).toBe("/var/lib/arona");
-    expect(cfg.isolation.toolUid).toBe(10002);
+    expect(cfg.isolation.toolUid).toBe(20001);
     // secret never leaks via stringification
     expect(JSON.stringify(cfg)).not.toContain("bench-secret-token");
     expect(JSON.stringify(cfg)).not.toContain("sk-test-secret");
