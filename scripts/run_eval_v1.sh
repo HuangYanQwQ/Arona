@@ -83,7 +83,7 @@ case "$MODE" in
       log "model smoke failed (see /tmp/arona-v1-model-smoke.json, err)"
     fi
     log "SDK VPN preflight (read-only; expected to fail until VPN is connected)..."
-    python3 -I - <<'PY' || true
+    python3 - <<'PY' || true
 import os
 try:
     from tsec_benchmark import TSecBenchmark
