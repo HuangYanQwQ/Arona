@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -87,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         "vpn_preflight": None,
         "errors": [],
     }
-    solver = args.arona_cmd
+    solver = shlex.split(args.arona_cmd)
     exit_code = 0
 
     try:
@@ -125,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
                         left = max(2, int((deadline - time.time()) / 60))
                         minutes = min(minutes, left)
                     cmd = [
-                        solver,
+                        *solver,
                         "solve",
                         code,
                         "--minutes",
