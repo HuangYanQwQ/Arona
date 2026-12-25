@@ -89,6 +89,19 @@ export class SubmissionAmbiguous extends AronaBenchmarkError {
   readonly responseJson: JsonObject;
 }
 
+/**
+ * TSecBench v1 / SDK error codes carried in platform JSON bodies:
+ *   task_not_found (404) | challenge_not_found (404) | invalid_state (409) |
+ *   duplicate (409) | resource_unavailable (503) | internal_error (500)
+ */
+export type PlatformErrorCode =
+  | "task_not_found"
+  | "challenge_not_found"
+  | "invalid_state"
+  | "duplicate"
+  | "resource_unavailable"
+  | "internal_error";
+
 export type SubmitOutcome = "accepted" | "rejected" | "ambiguous";
 
 export interface SubmitResponse {
@@ -117,6 +130,25 @@ export interface CloseResponse {
   status?: number;
   raw?: JsonObject;
   error?: string;
+}
+
+/** Platform business error (v1 contract: 4xx/5xx JSON {code, message, detail}). */
+export class PlatformError extends AronaBenchmarkError {
+  readonly code: string;
+  readonly detail: JsonObject;
+
+  constructor(code: string, message: string, status: number, detail: JsonObject = {}) {
+    super(code === "duplicate" ? "submission_rejected" : "platform_error", `${code}: ${message}`, { status, retryable: code === "resource_unavailable" });
+    this.name = `PlatformError(${code})`;
+    this.code = code;
+    this.detail = detail;
+  }
+}
+
+/** True for v1 codes that mean the challenge container slot is unavailable for now. */
+export function isPlatformCapacityError(e: unknown): boolean {
+  if (!(e instanceof PlatformError)) return false;
+  return e.code === "resource_unavailable" || (e.code === "invalid_state" && /max\s*active/i.test(e.message));
 }
 
 export interface BenchmarkClientOptions {

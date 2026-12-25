@@ -230,6 +230,11 @@ export function classifySubmitResponse(payload: unknown): { outcome: SubmitOutco
       if (inner[k] === true) return { outcome: "accepted", message: pickString(inner, ["message", "msg", "detail"]), raw };
     }
   }
+  // TSecBench v1 submit shape: {correct:false, awarded:0, correct_flag_count, total_flag_count, matched_flag_index}
+  // Explicit boolean false for `correct`/`is_correct` means an authoritative rejection (never ambiguous).
+  if (inner["correct"] === false || inner["is_correct"] === false) {
+    return { outcome: "rejected", message: pickString(inner, ["message", "msg", "detail", "reason"]) ?? "flag rejected", raw };
+  }
   // Explicit status/result strings
   for (const k of ["status", "result", "state", "verdict"]) {
     const v = inner[k];

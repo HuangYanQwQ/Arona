@@ -211,6 +211,136 @@ function effectiveEnvStatuses(env: Env): EnvStatus[] {
   return statuses;
 }
 
+
+/**
+ * Solve mode: run a single challenge with retry rounds until a soft per-run deadline.
+ * Designed for local TSecBench v1 evaluation where a Python SDK wrapper starts the container.
+ * Usage: arona solve <unique_code> [--minutes N] [--rounds N] [--gap S]
+ */
+export async function solve(env: Env, argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
+  const redactor = defaultRedactor;
+  let code: string | undefined;
+  let minutes = 60;
+  let rounds = 6;
+  let gapSec = 5;
+  let prestarted: string[] | undefined;
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i]!;
+    if (a === "--minutes" && argv[i + 1]) { minutes = Math.max(1, Number.parseInt(argv[++i]!, 10) || minutes); }
+    else if (a === "--rounds" && argv[i + 1]) { rounds = Math.max(1, Number.parseInt(argv[++i]!, 10) || rounds); }
+    else if (a === "--gap" && argv[i + 1]) { gapSec = Math.max(0, Number.parseInt(argv[++i]!, 10) || gapSec); }
+    else if (a === "--prestarted" && argv[i + 1]) { prestarted = argv[++i]!.split(",").map((x) => x.trim()).filter(Boolean); }
+    else if (!a.startsWith("--") && !code) { code = a; }
+  }
+  if (!code) {
+    io.stderr("arona solve: unique_code required\n");
+    io.stderr("usage: arona solve <unique_code> [--minutes N] [--rounds N] [--gap S]\n");
+    return 2;
+  }
+  let config: AronaConfig;
+  try {
+    config = loadConfig(env, redactor);
+  } catch (e) {
+    if (e instanceof ConfigError) {
+      io.stderr(`config error: ${e.variable} ${e.reasonCode}${e.detail ? ` (${e.detail})` : ""}\n`);
+    } else {
+      io.stderr("config error: invalid configuration\n");
+    }
+    return 1;
+  }
+  const runSeconds = Math.max(60, minutes * 60);
+  const logger = new Logger({ level: config.runtime.logLevel, redactor });
+  const runId = randomId("run-");
+  let db: AronaDb | undefined;
+  let scheduler: Scheduler | undefined;
+  try {
+    ensureStateDirs(config);
+    db = AronaDb.open(join(config.runtime.stateDir, "state.sqlite"));
+    const services: AronaServices = {
+      config, db, logger: logger.child({ runId }), redactor, benchmark: undefined as unknown as BenchmarkClient, runId,
+    };
+    const benchmark = new BenchmarkClient({
+      baseUrl: config.benchmark.baseUrl,
+      token: config.benchmark.token,
+      apiPrefix: config.benchmark.apiPrefix,
+      requestTimeoutMs: config.benchmark.requestTimeoutMs,
+    });
+    services.benchmark = benchmark;
+    const agentMod = await loadAgentModule();
+    if (!agentMod || typeof agentMod.createCommanderRunner !== "function") {
+      io.stderr("arona: agent layer not available; cannot solve\n");
+      return 1;
+    }
+    const commander = agentMod.createCommanderRunner({ services, config, logger: logger.child({ runId }) });
+    scheduler = new Scheduler(
+      { config: { ...config, runtime: { ...config.runtime, runTimeoutSeconds: runSeconds } }, db, logger: logger.child({ runId }), benchmark, commander, runId },
+      { onlyUniqueCode: code, retryUnfinished: true, maxRoundsPerChallenge: rounds, taskMaxSeconds: Math.max(60, Math.floor(runSeconds * 0.9)), ...(prestarted ? { prestartedAddresses: prestarted } : {}) },
+    );
+    const controller = new AbortController();
+    let userAborted = false;
+    const onSignal = (sig: NodeJS.Signals): void => {
+      userAborted = true;
+      logger.warn("signal received; aborting solve", { signal: sig });
+      scheduler?.abort();
+      controller.abort();
+    };
+    process.once("SIGINT", onSignal);
+    process.once("SIGTERM", onSignal);
+    let result;
+    try {
+      result = await scheduler.run(controller.signal);
+    } finally {
+      process.removeListener("SIGINT", onSignal);
+      process.removeListener("SIGTERM", onSignal);
+    }
+    let completed = false;
+    let flagsCorrect: number | null = null;
+    let flagsTotal: number | null = null;
+    try {
+      const fresh = await benchmark.listChallenges();
+      const row = fresh.challenges.find((c) => c.uniqueCode === code);
+      if (row) {
+        completed = row.isCompleted;
+        flagsCorrect = row.flagsCorrect;
+        flagsTotal = row.flagsTotal;
+      }
+    } catch {
+      /* best effort */
+    }
+    const summary: JsonObject = {
+      runId,
+      mode: "solve",
+      uniqueCode: code,
+      runStatus: result.status,
+      completed,
+      flagsCorrect,
+      flagsTotal,
+      userAborted,
+      tasks: result.tasks.map((t) => ({
+        uniqueCode: t.uniqueCode,
+        status: t.status,
+        flagsAccepted: t.flagsAccepted,
+        flagsSubmitted: t.flagsSubmitted,
+        summary: redactor.redactString(t.summary ?? ""),
+        ...(t.error ? { error: redactor.redactString(t.error) } : {}),
+      })) as unknown as JsonValue,
+      capacityBackoffCount: result.capacityBackoffCount,
+      ...(result.error ? { error: redactor.redactString(result.error) } : {}),
+    };
+    io.stdout(JSON.stringify(redactor.redactValue(summary), null, 2) + "\n");
+    try { await commander.dispose?.(); } catch { /* ignore */ }
+    if (result.status === "auth_failed" || result.status === "prefix_unavailable") return 1;
+    if (completed) return 0;
+    if (result.status === "completed" && result.tasks.some((t) => t.flagsAccepted > 0)) return 0;
+    return userAborted ? 0 : 1;
+  } catch (e) {
+    io.stderr(`arona: solve failed: ${redactor.redactString(redactorMessage(e))}\n`);
+    return 1;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 export async function doctor(env: Env, args: string[], io: CliIo = DEFAULT_IO): Promise<number> {
   const redactor = makeRedactorFromEnv(env);
   const jsonMode = args.includes("--json");
@@ -662,6 +792,7 @@ function printUsage(io: CliIo): void {
       "usage: arona <command> [options]",
       "commands:",
       "  run                 run the benchmark scheduler",
+      "  solve <code> [--minutes N] [--rounds N] [--gap S] [--prestarted a,b]   solve one challenge, retrying until deadline",
       "  doctor [--json] [--tools] [--benchmark]   validate environment, binaries, tools, state dir",
       "  version             print version information",
       "  mock-e2e            run the local mock end-to-end scenario (if agent layer provides it)",
@@ -676,6 +807,8 @@ export async function main(argv: string[] = process.argv.slice(2), env: Env = pr
   switch (command) {
     case "run":
       return run(env, io);
+    case "solve":
+      return solve(env, rest, io);
     case "doctor":
       return doctor(env, rest, io);
     case "version":

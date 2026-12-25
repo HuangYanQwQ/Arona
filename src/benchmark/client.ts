@@ -5,6 +5,7 @@ import {
   CloseResponse,
   ContractError,
   ListResponse,
+  PlatformError,
   PrefixUnavailable,
   StartResponse,
   SubmissionAmbiguous,
@@ -170,11 +171,41 @@ export class BenchmarkClient {
     return resp.bodyText.slice(0, 500);
   }
 
+  /** Extract the v1 platform error code from a JSON error body (or undefined). */
+  #platformErrorCode(resp: HttpResponse): { code: string; message: string; detail: JsonObject } | undefined {
+    try {
+      const parsed = JSON.parse(resp.bodyText) as unknown;
+      if (typeof parsed === "object" && parsed !== null) {
+        const obj = parsed as Record<string, unknown>;
+        const code = typeof obj["code"] === "string" ? obj["code"] : undefined;
+        if (code) {
+          const message = typeof obj["message"] === "string" ? obj["message"] : "";
+          const detail = typeof obj["detail"] === "object" && obj["detail"] !== null && !Array.isArray(obj["detail"]) ? (obj["detail"] as JsonObject) : {};
+          return { code, message, detail };
+        }
+      }
+    } catch {
+      /* not JSON */
+    }
+    return undefined;
+  }
+
   /** Classify a non-2xx response into the frozen error taxonomy. */
   classifyError(resp: HttpResponse): AronaBenchmarkError {
     const text = this.#errorText(resp);
     if (resp.status === 401 || resp.status === 403 || looksLikeAuthError(text)) {
       return new AuthError(resp.status || 401);
+    }
+    // v1 platform business errors: {code, message, detail}.
+    const plat = this.#platformErrorCode(resp);
+    if (plat) {
+      if (plat.code === "task_not_found") return new AuthError(resp.status || 404);
+      if (plat.code === "resource_unavailable") return new CapacityUnavailable("resource_unavailable", resp.status, parseRetryAfterMs(resp.headers.get("retry-after")));
+      if (plat.code === "invalid_state" && looksLikeCapacityError(plat.message)) {
+        return new CapacityUnavailable("invalid_state_max_active", resp.status, parseRetryAfterMs(resp.headers.get("retry-after")));
+      }
+      if (plat.code === "internal_error" || resp.status >= 500) return new TransientError(`${plat.code}: ${plat.message}`, resp.status);
+      return new PlatformError(plat.code, plat.message, resp.status, plat.detail);
     }
     if (resp.status === 404) return new PrefixUnavailable(404);
     if (resp.status === 429) {
@@ -397,6 +428,24 @@ export class BenchmarkClient {
       // Rate limited: server did not process; report as capacity-like ambiguous-with-retry signal
       throw new CapacityUnavailable("submit_rate_limited", 429, parseRetryAfterMs(resp.headers.get("retry-after")));
     }
+    // v1 platform business codes on non-2xx submit responses (checked before generic 5xx).
+    const platErr = this.#platformErrorCode(resp);
+    if (platErr) {
+      if (platErr.code === "duplicate") {
+        // Same flag_index was already correctly submitted (idempotent) — treat as accepted.
+        return { outcome: "accepted", requestId: resp.headers.get("x-request-id") ?? "", raw: parseJsonObjectSafe(resp.bodyText), message: "duplicate (already accepted)" };
+      }
+      if (platErr.code === "task_not_found") throw new AuthError(resp.status || 404);
+      if (platErr.code === "resource_unavailable") throw new CapacityUnavailable("resource_unavailable", resp.status, parseRetryAfterMs(resp.headers.get("retry-after")));
+      if (platErr.code === "invalid_state" && /max\s*active/i.test(platErr.message)) {
+        throw new CapacityUnavailable("invalid_state_max_active", resp.status, parseRetryAfterMs(resp.headers.get("retry-after")));
+      }
+      if (platErr.code === "invalid_state" || platErr.code === "challenge_not_found") {
+        throw new SubmissionRejected(platErr.message || platErr.code, { status: resp.status, code: platErr.code });
+      }
+      if (platErr.code === "internal_error") throw new SubmissionAmbiguous(`submit internal_error`, { status: resp.status, code: platErr.code });
+      throw new SubmissionAmbiguous(`submit platform error ${platErr.code}`, { status: resp.status, code: platErr.code, message: platErr.message.slice(0, 300) });
+    }
     if (resp.status >= 500 || resp.status === 408) {
       throw new SubmissionAmbiguous(`submit server error HTTP ${resp.status}`, { status: resp.status });
     }
@@ -448,6 +497,16 @@ export class BenchmarkClient {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
   }
+}
+
+function parseJsonObjectSafe(bodyText: string): JsonObject {
+  try {
+    const p = JSON.parse(bodyText) as unknown;
+    if (typeof p === "object" && p !== null && !Array.isArray(p)) return p as JsonObject;
+  } catch {
+    /* ignore */
+  }
+  return {};
 }
 
 function parseRetryAfterMs(header: string | null): number | undefined {

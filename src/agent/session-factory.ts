@@ -300,7 +300,22 @@ export async function createAronaSession(deps: SessionFactoryDeps, args: CreateS
   mkdirSync(args.challenge.workspace.root, { recursive: true, mode: 0o700 });
 
   const systemPrompt = buildBaseSystemPrompt(role, specialistRole);
-  const settings = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
+  // Retry policy: deterministic tests keep retry off unless explicitly enabled via env
+  // (ARONA_PI_RETRY_ENABLED=1), in which case transient model-layer errors are retried
+  // with exponential backoff. An optional ARONA_PI_HTTP_TIMEOUT_MS sets the provider request timeout.
+  const retryEnabled = process.env.ARONA_PI_RETRY_ENABLED === "1";
+  const retryMax = Number.parseInt(process.env.ARONA_PI_RETRY_MAX ?? "3", 10);
+  const retryBase = Number.parseInt(process.env.ARONA_PI_RETRY_BASE_MS ?? "2000", 10);
+  const httpTimeout = Number.parseInt(process.env.ARONA_PI_HTTP_TIMEOUT_MS ?? "600000", 10);
+  const settings = SettingsManager.inMemory({
+    compaction: { enabled: false },
+    retry: {
+      enabled: retryEnabled,
+      maxRetries: Number.isFinite(retryMax) ? Math.max(0, retryMax) : 3,
+      baseDelayMs: Number.isFinite(retryBase) ? Math.max(100, retryBase) : 2000,
+      provider: { timeoutMs: Number.isFinite(httpTimeout) ? Math.max(10_000, httpTimeout) : 600_000, maxRetryDelayMs: 60_000 },
+    },
+  });
 
   // Optional repo skills (generic domain methodology); fall back cleanly if absent.
   const skillsDir = deps.skillsDir && existsSync(deps.skillsDir) ? deps.skillsDir : resolveSkillsDir({ skillsDir: deps.skillsDir });

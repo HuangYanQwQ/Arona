@@ -313,3 +313,20 @@ describe("CLI dynamic agent/mock hooks", () => {
     }
   });
 });
+
+
+describe("CLI solve", () => {
+  it("solve without unique_code exits 2 with usage", () => {
+    const r = runCli(["solve"], cleanEnv());
+    expect(r.status).toBe(2);
+    expect(r.stderr).toContain("unique_code required");
+  });
+
+  it("solve without env fails fast with variable names only", () => {
+    const r = runCli(["solve", "CHAL-001"], cleanEnv(), { timeoutMs: 30_000 });
+    expect(r.status).toBe(1);
+    expect(r.stderr).toMatch(/config error: (BENCHMARK_|LLM_)/);
+    expect(r.stderr).not.toContain(FAKE_TOKEN);
+    expect(r.stderr).not.toContain(FAKE_KEY);
+  });
+});

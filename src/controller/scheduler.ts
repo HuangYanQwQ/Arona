@@ -2,7 +2,7 @@ import type { AronaDb } from "../state/db.js";
 import { nowIso, randomId } from "../state/db.js";
 import type { Logger } from "../logger.js";
 import type { BenchmarkClient } from "../benchmark/client.js";
-import { AuthError, CapacityUnavailable, ContractError, PrefixUnavailable, TransientError, type NormalizedChallenge } from "../benchmark/types.js";
+import { AuthError, CapacityUnavailable, ContractError, PlatformError, PrefixUnavailable, TransientError, isPlatformCapacityError, type NormalizedChallenge } from "../benchmark/types.js";
 import { allocateTaskBudget, computeRunDeadline, type RunDeadline, type TaskBudget } from "./budgets.js";
 import type { ChallengeContext, CommanderOutcome, CommanderRunner, WorkspaceLayout } from "../contracts.js";
 import { mkdirSync, chmodSync } from "node:fs";
@@ -47,6 +47,20 @@ export interface SchedulerOptions {
   maxCapacityRetries?: number;
   /** Max challenge attempts (start retries) before terminal failure. */
   maxStartAttempts?: number;
+  /** Restrict to a single challenge code (solve mode); other challenges are left untouched. */
+  onlyUniqueCode?: string;
+  /** Per-task soft budget cap in seconds (default: min(runTimeout, 1800)). */
+  taskMaxSeconds?: number;
+  /** Retry failed challenges in later rounds until deadline (solve mode). Default false. */
+  retryUnfinished?: boolean;
+  /** Optional per-task retry limit when retryUnfinished is true. */
+  maxRoundsPerChallenge?: number;
+  /**
+   * Pre-started addresses (from an external driver such as the Python SDK which already called
+   * start_challenge). When set, the scheduler skips benchmark start and never closes (the
+   * external driver owns container lifecycle). Applies only to `onlyUniqueCode`.
+   */
+  prestartedAddresses?: string[];
 }
 
 /** Deterministic internal id for a challenge/run to avoid path traversal from untrusted unique_code. */
@@ -176,12 +190,33 @@ export class Scheduler {
       const startAttempts = new Map<string, number>();
       let challengeIndex = 0;
       const allChallenges: NormalizedChallenge[] = list.challenges;
+      // Optional single-challenge / filter mode (solve). Restricts work without touching others.
+      const filteredChallenges = this.#opts.onlyUniqueCode
+        ? allChallenges.filter((c) => c.uniqueCode === this.#opts.onlyUniqueCode)
+        : allChallenges;
+      if (this.#opts.onlyUniqueCode && filteredChallenges.length === 0) {
+        db.finishRun(runId, "failed");
+        return {
+          runId,
+          status: "failed",
+          tasks: [],
+          startedAt: startedAtIso,
+          finishedAt: nowIso(),
+          error: "challenge_not_found_in_list",
+          capacityBackoffCount: this.capacityBackoffCount,
+        };
+      }
+      const roundsUsed = new Map<string, number>();
+      const maxRounds = this.#opts.maxRoundsPerChallenge ?? 1;
       // Skip already-completed ones.
-      const pendingQueue: NormalizedChallenge[] = allChallenges.filter((c) => !c.isCompleted);
+      const pendingQueue: NormalizedChallenge[] = filteredChallenges.filter((c) => !c.isCompleted);
+      // In retry mode, remember unfinished challenges so they can be re-tried in later rounds.
+      const unfinishedPool: NormalizedChallenge[] = [];
+      let lastTaskDoneAt = this.#now();
 
       const abortSignal = (): AbortSignal => abortController.signal;
       const runStatusForTask = async (challenge: NormalizedChallenge, slotIndex: number): Promise<void> => {
-        await this.#runOne(challenge, runDeadline, results, capacityRetries, startAttempts, pendingQueue, abortSignal());
+        await this.#runOne(challenge, runDeadline, results, capacityRetries, startAttempts, pendingQueue, abortSignal(), unfinishedPool);
       };
 
       // Main loop: launch up to concurrency, wait for slots.
@@ -214,6 +249,24 @@ export class Scheduler {
         if (taskPromises.size === 0) break;
         // Wait for any task to complete.
         await Promise.race([...taskPromises.values()]);
+
+        // Retry rounds (solve mode): re-queue challenges that did not complete, until deadline.
+        if (this.#opts.retryUnfinished && pendingQueue.length === 0 && taskPromises.size === 0 && unfinishedPool.length > 0 && !this.aborted && !signal.aborted) {
+          if (this.#now() >= runDeadline.deadlineMs - runDeadline.teardownReserveMs) break;
+          const timeLeft = runDeadline.deadlineMs - runDeadline.teardownReserveMs - this.#now();
+          if (timeLeft < 15_000) break;
+          // A short gap lets platform-side state settle; clamp to remaining time.
+          await this.#sleep(Math.min(5000, Math.max(0, timeLeft - 1000)));
+          if (this.aborted || signal.aborted) break;
+          for (const ch of unfinishedPool.splice(0, unfinishedPool.length)) {
+            const used = roundsUsed.get(ch.uniqueCode) ?? 0;
+            if (used >= maxRounds) continue;
+            roundsUsed.set(ch.uniqueCode, used + 1);
+            db.updateChallengeStatus(runId, ch.uniqueCode, "DISCOVERED");
+            pendingQueue.push(ch);
+          }
+          if (pendingQueue.length === 0) break;
+        }
       }
 
       // Deadline reached with tasks still in flight: abort them (their per-task timers are set
@@ -285,6 +338,7 @@ export class Scheduler {
     startAttempts: Map<string, number>,
     pendingQueue: NormalizedChallenge[],
     signal: AbortSignal,
+    unfinishedPool?: NormalizedChallenge[],
   ): Promise<void> {
     const { config, db, logger, benchmark, runId } = this.#deps;
     const code = challenge.uniqueCode;
@@ -305,12 +359,19 @@ export class Scheduler {
       }
       claimed = true;
 
-      // Start with capacity/backoff handling; CapacityUnavailable from client already retried some.
-      let start;
+      // External driver (Python SDK) may have already started the container and passed addresses.
+      // In that case skip the platform start call and never close (the driver closes).
+      let start: { uniqueCode: string; addresses: string[]; containerStatus: string | null; raw: Record<string, unknown>; needsInspection: boolean };
+      const externalAddresses = this.#opts.prestartedAddresses;
+      if (externalAddresses && externalAddresses.length > 0) {
+        logger.info("using externally started challenge container", { challenge: code, addressCount: externalAddresses.length });
+        start = { uniqueCode: code, addresses: [...externalAddresses], containerStatus: "running", raw: {}, needsInspection: false };
+        startAttempts.set(code, attempt);
+      } else {
       try {
         start = await benchmark.startChallenge(code, signal);
       } catch (e) {
-        if (e instanceof CapacityUnavailable) {
+        if (e instanceof CapacityUnavailable || isPlatformCapacityError(e)) {
           this.capacityBackoffCount += 1;
           this.lowerConcurrency();
           const retries = (capacityRetries.get(code) ?? 0) + 1;
@@ -349,6 +410,7 @@ export class Scheduler {
           return;
         }
         throw e;
+      }
       }
 
       const internalId = safeIdFrom(code);
@@ -390,7 +452,7 @@ export class Scheduler {
 
       const pendingCount = 1 + pendingQueue.length;
       const budget: TaskBudget = allocateTaskBudget(runDeadline, this.#now(), pendingCount, {
-        maxTaskSeconds: Math.min(config.runtime.runTimeoutSeconds, 1800),
+        maxTaskSeconds: this.#opts.taskMaxSeconds ?? Math.min(config.runtime.runTimeoutSeconds, 1800),
       });
       const ctx: ChallengeContext = {
         runId,
@@ -450,11 +512,16 @@ export class Scheduler {
         db.updateChallengeStatus(runId, code, "FAILED_TERMINAL", { error: outcome.error ?? null });
         results.push({ uniqueCode: code, status: "failed", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error });
       }
+      // Track unfinished challenges for retry rounds when the run is in retry mode.
+      if (outcome.status !== "completed" && unfinishedPool && !this.aborted) {
+        unfinishedPool.push(challenge);
+      }
     } finally {
       // Only close challenges whose container this claim actually started: a skipped duplicate claim
       // must never close another scheduler instance's LIVE challenge, and a start that failed
       // (capacity/auth/contract) never produced a container to release.
-      if (containerStarted) {
+      const externalOwned = Boolean(this.#opts.prestartedAddresses && this.#opts.prestartedAddresses.length > 0);
+      if (containerStarted && !externalOwned) {
         db.updateChallengeStatus(runId, code, "CLOSING");
         const closeRes = await benchmark.closeChallenge(code, undefined).catch((e: unknown) => ({ ok: false, error: e instanceof Error ? e.message : String(e) }));
         if (closeRes.ok) {

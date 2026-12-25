@@ -38,7 +38,14 @@ export type SubmitMode =
   | "rate-limited" // HTTP 429 + Retry-After
   | "auth" // HTTP 401
   | "auth-403" // HTTP 403
-  | "oversize"; // HTTP 200 with an oversized body
+  | "oversize" // HTTP 200 with an oversized body
+  | "v1-accepted" // HTTP 200 {correct:true, awarded, correct_flag_count, total_flag_count}
+  | "v1-rejected" // HTTP 200 {correct:false, awarded:0, ...}
+  | "v1-duplicate" // HTTP 409 {code:"duplicate", message}
+  | "v1-resource-unavailable" // HTTP 503 {code:"resource_unavailable", message}
+  | "v1-invalid-state" // HTTP 409 {code:"invalid_state", message:"task ended"}
+  | "v1-invalid-state-max-active" // HTTP 409 {code:"invalid_state", message:"max active challenge instances"}
+  | "v1-task-not-found" // HTTP 404 {code:"task_not_found", message}
 
 export interface MockBenchmarkChallenge {
   unique_code?: string;
@@ -508,7 +515,7 @@ export class MockBenchmarkServer {
 
     const modes = this.options.submitModes;
     let mode: SubmitMode = modes && modes.length > 0 ? modes[idx % modes.length]! : (this.options.submitMode ?? "explicit-accepted");
-    const accepting: SubmitMode[] = ["explicit-accepted", "accepted-implicit", "accepted-unknown"];
+    const accepting: SubmitMode[] = ["explicit-accepted", "accepted-implicit", "accepted-unknown", "v1-accepted"];
     const expectedFlag = this.options.submitFlags?.[code];
     if (expectedFlag !== undefined && flag !== expectedFlag && accepting.includes(mode)) {
       mode = "rejected";
@@ -542,6 +549,36 @@ export class MockBenchmarkServer {
     }
     if (mode === "rejected-error") {
       this.#json(res, this.options.submitStatus ?? 400, { error: "wrong flag" }, { "x-request-id": headerRequestId });
+      return;
+    }
+    if (mode === "v1-accepted") {
+      this.#markAccepted(code);
+      const st = this.#states.get(code);
+      this.#json(res, this.options.submitStatus ?? 200, { correct: true, awarded: 100, cumulative_score: 100, correct_flag_count: st?.flagsCorrect ?? 1, total_flag_count: st?.flagsTotal ?? 1, matched_flag_index: 0, request_id: headerRequestId }, { "x-request-id": headerRequestId });
+      return;
+    }
+    if (mode === "v1-rejected") {
+      this.#json(res, this.options.submitStatus ?? 200, { correct: false, awarded: 0, cumulative_score: 0, correct_flag_count: 0, total_flag_count: 1, matched_flag_index: null, message: "flag did not match", request_id: headerRequestId }, { "x-request-id": headerRequestId });
+      return;
+    }
+    if (mode === "v1-duplicate") {
+      this.#json(res, 409, { code: "duplicate", message: "already accepted", detail: {} });
+      return;
+    }
+    if (mode === "v1-resource-unavailable") {
+      this.#json(res, 503, { code: "resource_unavailable", message: "range instance not ready", detail: {} });
+      return;
+    }
+    if (mode === "v1-invalid-state") {
+      this.#json(res, 409, { code: "invalid_state", message: "task ended", detail: {} });
+      return;
+    }
+    if (mode === "v1-invalid-state-max-active") {
+      this.#json(res, 409, { code: "invalid_state", message: "max active challenge instances reached", detail: {} });
+      return;
+    }
+    if (mode === "v1-task-not-found") {
+      this.#json(res, 404, { code: "task_not_found", message: "invalid or unknown benchmark token", detail: {} });
       return;
     }
     if (mode === "ambiguous") {

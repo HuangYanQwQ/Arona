@@ -13,7 +13,7 @@ import type { AronaServices, EvidenceService, SubmissionGate } from "../contract
 import type { EvidenceRow, SubmissionRow } from "../state/db.js";
 import { candidateHash, nowIso, randomId } from "../state/db.js";
 import type { JsonObject, JsonValue, SubmissionReceipt, SubmitFlagInput } from "../types.js";
-import { AuthError, CapacityUnavailable, SubmissionAmbiguous, SubmissionRejected } from "../benchmark/types.js";
+import { AuthError, CapacityUnavailable, PlatformError, SubmissionAmbiguous, SubmissionRejected } from "../benchmark/types.js";
 import { boundJson } from "../benchmark/normalize.js";
 import type { Redactor } from "../state/redact.js";
 
