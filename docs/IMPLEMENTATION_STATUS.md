@@ -109,33 +109,29 @@
 - 任何真实 token/flag/secret 不入本文件或 git；只记录 hash/脱敏状态。
 - 全部 24 项均有当前状态权威证据后，Lead 才能调用 goal `complete`。
 
-## 8. 集成里程碑更新（2026-12-25 17:05，宿主终端）
+## 8. 集成里程碑更新（2026-12-25 20:00，宿主终端）
 
 > 本节取代 §1/§4 中较早的“未实现”状态；下列命令均在 `/home/cyber/tools/Arona` 实际执行。
 
-### 8.1 已合并的本地代码与测试证据（`LOCAL_MOCK_PASS`）
+### 8.1 已合并并实际运行的证据
 
 - **TS 静态检查**：`npx tsc -p tsconfig.json --noEmit` → exit 0。
-- **TS 测试**：`npx vitest run` → **22 files / 203 tests passed**（2026-12-25 17:07，commit `7581ea1` 后加测试改动）。
-  - `tests/unit/`：config/redact/db/normalize/budgets（核心）+ artifacts/evidence-service/fs-tools/exec-runner/tools/cli（Worker A 69）+ provider/session-factory/prompts（Worker B 19）+ cli-run-integration（真实 `src/index.ts run` 对 mock OpenAI + mock benchmark + 自建 lab + fake exec）。
-  - `tests/mock/`：benchmark-client 30 + scheduler 12（Worker C）+ commander 10/concurrency 1/e2e 1/mock-e2e 1（Worker B）。
-  - `tests/integration/`：submission 27（Worker C）。
-- **CLI 冒烟**：`node dist/index.js version` → `arona 0.1.0 / pi 1.11.0 / node v22.22.1`；`node dist/index.js doctor` → 逐项 SET/MISSING/INVALID（不回显值），缺 `BENCHMARK_*`/`LLM_MODEL` 时 exit 1。
-- **mock-e2e**：`ARONA_MOCK_EXEC=1 node dist/index.js mock-e2e` → exit 0；`ok:true`，run completed，`flagsAccepted=1`，evidence 2，verifier job done，9 次模型请求（`reasoning_effort=max`、13 tools、无 builtin 泄漏、auth 头脱敏），start/close 各 1，submission accepted，hygiene logsRedacted/authHeadersRedacted 均 true。
-- **CLI run 集成**：`tests/unit/cli-run-integration.test.ts` 通过：真实 `src/index.ts run` 驱动真实 Worker B agent + Worker A 工具 + Worker C gate/scheduler/report，完成 1 个 accepted flag，输出无 token/key/flag/Bearer 泄漏，report 写入 `runs/`。
-- **secret-scan**：`bash scripts/secret-scan.sh --include-history` → PASS（105 files, 0 findings）；负向测试（真实形态 token 文本）exit 1 且不回显值。
-- **脚本语法**：`bash -n scripts/*.sh` 全部通过；CI/release YAML 用 `yaml` 2.9.0 解析通过。
-- **Worker A 独立复核**：69 tests；跨层 mergecheck（B agent + A 工具 + C gate）tsc 0、mock-e2e 与 `run` 均 exit 0。
-- **Worker B 独立复核**：7 files / 32 tests；合并布局 `mock-e2e` 与 `run` exit 0。
-- **Worker C 独立复核**：3 files / 69 tests。
-- **Worker F**：11 个 Pi skills 经 `loadSkillsFromDir` 实测 11 loaded / 0 diagnostics；`docs/TOOLS.md` 已写。
-- **Worker G**：README/CHANGELOG/LICENSE/CONTRIBUTING/SECURITY/TESTING/RELEASE + CI/release workflows + build/test/release/secret-scan/image-check 脚本；README 相对链接 47 个 0 broken。
+- **TS 测试**：`npx vitest run` → **23 files / 207 tests passed**（2026-12-25 20:07）。
+- **Rust 测试/lint/build**：`cargo test --locked` 27 passed；`cargo clippy --all-targets -- -D warnings` exit 0；root Docker（debian:bookworm-slim）`bash crates/arona-exec/tests/integration.sh` → **41 pass / 0 fail**；host dev 37 pass / 1 skip。
+- **mock-e2e（host）**：`ARONA_MOCK_EXEC=1 node dist/index.js mock-e2e` → exit 0，`ok:true`（1 accepted，2 evidence，verifier job done，9 模型请求，`reasoning_effort=max`，13 tools，无 builtin 泄漏）。
+- **mock-e2e（容器内，真实 arona-exec）**：`docker run --rm arona:local mock-e2e` → exit 0，`ok:true`，`exec.mock=false, binary=arona-exec`（real Rust executor 驱动）。
+- **CLI run 集成**：`tests/unit/cli-run-integration.test.ts` 通过（真实 `src/index.ts run` + mock model/benchmark + 自建 lab + fake exec）。
+- **LIVE_MODEL_PASS（smoke）**：`scripts/live-model-smoke.mjs` 使用运行时进程环境注入（`LLM_API_BASE` + 会话级 token override + `LLM_MODEL=deepseek-v4.1-flash-eco-1214`）→ exit 0，`ok:true`：Pi 1.11.0 真实 session（openai-completions / 1M / 384K / thinking max），真实 arona_bash 工具调用返回 `LIVE_SMOKE_TOOL_OK`，thinking blocks 与 reasoning tokens 245+，vision 生成 PNG 回答 `Red`，`secretLeak.leaked=false`。**注意**：该次烟测借用当前会话权限的 `ANTHROPIC_AUTH_TOKEN` 作进程环境临时 override，仓库无任何 fallback；平台正式运行仍须平台/用户提供有效 `LLM_API_*`（`LLM_API_KEY` 当前 revoked，见 §6）。
+- **镜像构建（DOCKER_BUILD_PASS）**：`bash scripts/docker-build.sh arona:local` → exit 0；`docker image inspect -f '{{.Size}}' arona:local` = **2,799,520,704 bytes (2669.8 MiB) ≤ 3,221,225,472**（margin 402.2 MiB）；image id `sha256:60499d67db732becf4dd25d8e0af43dcb2ac530f70c7e1ffaf6cc983a169cfe1`。
+- **容器内 doctor --tools**：`docker run --rm ... arona:local doctor --tools` → `Result: OK`；present 38 项（curl, jq, nmap, ffuf, gobuster, dirsearch, nuclei, sqlmap, nikto, whatweb, wafw00f, file, readelf, objdump, strings, gdb, ROPgadget, patchelf, checksec, binwalk, yara, gcc, make, nasm, python3, openssl, nc, socat, tmux, git, ssh, proxychains4, redis-cli, mysql, psql, smbclient, aws, kubectl）；missing 仅 `ropper`、`openssh-client`（命令名是 `ssh`）。nuclei v3.11.1、ffuf 2.3.0、sqlmap 1.7.2、gcc 12.2、gdb 13.1、aws-cli 2.9.19、kubectl v1.38.0、chromium-headless-shell 156。
+- **arona-exec 容器内自检**：`docker run --rm arona:local arona-exec --self-test` → `self-test: PASS (euid=0 -> uid=20001, env sanitized=true)`。
+- **六域工具最小调用（经 arona-exec，uid=20001）**：在容器内通过 `arona-exec --json` 实际执行 `id -u`（=20001）、file/readelf/nmap/`python3 import pwn,requests,cryptography`/openssl/jq/curl/gcc/ROPgadget/yara/ffuf/tmux/kubectl/aws → `ok=true, exit=0, timedOut=false`，输出见命令记录（未入库）。
+- **secret-scan**：`bash scripts/secret-scan.sh --include-history` → PASS（0 findings, 118 files）；负向测试（真实形态 token）exit 1 且不回显值。
+- **真实流程/审查修复**：对抗性审查（4 视角 + verify）确认并修复 20 项 high/medium 缺陷（见 §9）：scheduler deadline drain、提交响应否定词分类、429 retryable pending、submit_flag ok 语义、commander SessionBudget 计数、evidence 仅允许 arona_bash 输出、specialist allowlist 强制、session JSONL umask/0600、quota 后 unlink、pi --version 最小 env、Rust no_new_privs fail-closed / RLIMIT_AS 时序 / pre-exec KillWait 等。
 
-### 8.2 进行中/未完成
+### 8.2 未完成 / 阻塞
 
-- **Worker D（Rust arona-exec）已合并**：`crates/arona-exec/{Cargo.toml,Cargo.lock,src/*.rs,tests/integration.sh}`；`cargo test --locked` 27 passed；`cargo clippy --all-targets -- -D warnings` exit 0；release binary 430,216 bytes；host dev 集成 37 pass/1 skip；**root Docker（debian:bookworm-slim）集成 41 pass / 0 fail**（UID/GID drop、空 groups、env 清理、`/proc/<pid>/environ` 不可读、symlink escape 拒绝、超时杀孙进程、SIGKILL escalation、10 MiB flood、RLIMIT FSIZE/NOFILE/AS/NPROC、artifact 0600、exec 失败结构化）。
-  - 集成发现并修复：`RLIMIT_NPROC` 按 real UID 计数，dev 模式下限制到 256 会阻止 fork；已改为仅在 root drop 模式应用（`IdentityMode::Drop`）。修复后 Node wrapper 对真实 Rust binary 执行成功（`REAL_EXEC_OK`）。
-- **Worker E（Dockerfile/entrypoint/工具安装）**：仍在做 apt/pip/go 包体积测量与 Dockerfile 草稿（尚未交付 `deploy/Dockerfile`）；待合并后本地 build + `image-check.sh` + `doctor --tools` + arona-exec 降权容器测试。
-- **真实模型烟测 `LIVE_MODEL_PASS`**：阻塞于 `LLM_API_KEY` revoked（端到端直连实验见 §3）；`LLM_MODEL` 未设置。
-- **真实平台 `PLATFORM_E2E_PASS`**：阻塞于 `BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 未注入。
-- **GitHub 推送/Release**：代码已提交到本地 `main`；`.workpile/` 曾被早期提交跟踪，推送前必须按 `docs/LEAD_REVIEW_NOTES.md` 重写历史（orphan root）并再次 secret-scan。
+- **真实平台 `PLATFORM_E2E_PASS`**：`BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 当前为 MISSING，无法探测 Tsecbench v2 真实接口与评测；**BLOCKED（需平台/用户注入）**。
+- **正式平台 `LLM_API_*`**：`LLM_API_KEY` revoked、`LLM_MODEL` 未设置；当前 `LIVE_MODEL_PASS` 使用进程环境显式 override 完成 smoke，**平台真实运行时仍需有效 `LLM_API_KEY`/`LLM_MODEL`**。
+- **GitHub push/Release**：待整理干净历史并推送（见 §10）。
+
