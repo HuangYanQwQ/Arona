@@ -58,8 +58,9 @@ case "$ACTION" in
     pkill -f 'openvpn.*--config.*arona' 2>/dev/null || true
     bash "$ROOT/scripts/vpn-route-guard.sh" clear || true
     ;;
-  up|"")
-    OVPN="${ACTION:-}"; shift || true
+  up|""|*.ovpn|*/*)
+    if [ "$ACTION" = "up" ] || [ -z "$ACTION" ]; then OVPN=""; else OVPN="$ACTION"; fi
+    shift || true
     ROUTES_FILE=""
     while [ "$#" -gt 0 ]; do
       case "$1" in

@@ -5,7 +5,7 @@ import type { BenchmarkClient } from "../benchmark/client.js";
 import { AuthError, CapacityUnavailable, ContractError, PlatformError, PrefixUnavailable, TransientError, isPlatformCapacityError, type NormalizedChallenge } from "../benchmark/types.js";
 import { allocateTaskBudget, computeRunDeadline, type RunDeadline, type TaskBudget } from "./budgets.js";
 import type { ChallengeContext, CommanderOutcome, CommanderRunner, WorkspaceLayout } from "../contracts.js";
-import { mkdirSync, chmodSync } from "node:fs";
+import { mkdirSync, chmodSync, chownSync } from "node:fs";
 import { join } from "node:path";
 import type { AronaConfig } from "../config.js";
 
@@ -427,24 +427,33 @@ export class Scheduler {
       for (const dir of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp, workspace.logs, join(config.runtime.stateDir, "sessions")]) {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
+      // Make the workspace reachable and writable for the per-task tool UID.
+      // - Ancestors (workspaceDir, per-run dir) need execute/traverse permission so the dropped
+      //   UID can fchdir() and resolve paths; they stay root-owned (0711: traverse only).
+      // - The per-challenge root and its subdirs are chowned to the tool UID (0750).
+      const uid = config.isolation.toolUid;
+      const gid = config.isolation.toolGid;
+      const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
       try {
-        // Make workspace writable for tool UID (supervisor may run as root or dev user).
-        const uid = config.isolation.toolUid;
-        const gid = config.isolation.toolGid;
-        if (process.getuid && process.getuid() === 0) {
+        // Always ensure ancestors are traversable (even when running as dev user for local tests).
+        const runDir = join(config.runtime.workspaceDir, runId);
+        for (const d of [config.runtime.workspaceDir, runDir]) {
+          try { chmodSync(d, 0o711); } catch { /* best effort */ }
+        }
+        if (isRoot) {
+          for (const dir of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp]) {
+            chownSync(dir, uid, gid);
+            chmodSync(dir, 0o750);
+          }
+          // The workspace root parent (run dir) stays root-owned 0711; challenge root 0750 owned by tool UID.
+          try { chmodSync(workspace.root, 0o750); } catch { /* best effort */ }
+        } else {
           for (const dir of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp]) {
             chmodSync(dir, 0o750);
-            try {
-              // eslint-disable-next-line @typescript-eslint/no-require-imports
-              const { chownSync } = require("node:fs") as typeof import("node:fs");
-              chownSync(dir, uid, gid);
-            } catch {
-              /* best effort */
-            }
           }
         }
-      } catch {
-        /* best effort */
+      } catch (e) {
+        logger.warn("workspace permission setup failed", { challenge: code, error: e instanceof Error ? e.message : String(e) });
       }
 
       db.updateChallengeStatus(runId, code, "ACTIVE", { addresses: start.addresses });

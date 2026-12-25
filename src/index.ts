@@ -584,6 +584,18 @@ function ensureStateDirs(config: AronaConfig): void {
       /* best effort */
     }
   }
+  // The state root must be traversable by tool UIDs so workspace dirs under it are reachable.
+  // Everything sensitive inside (state.sqlite, sessions/, logs/, runs/) stays 0700 root-only.
+  try {
+    if (typeof process.getuid === "function" && process.getuid() === 0) {
+      chmodSync(config.runtime.stateDir, 0o711);
+      if (config.runtime.workspaceDir.startsWith(config.runtime.stateDir + "/")) {
+        chmodSync(config.runtime.stateDir, 0o711);
+      }
+    }
+  } catch {
+    /* best effort */
+  }
 }
 
 export async function run(env: Env, io: CliIo = DEFAULT_IO): Promise<number> {
