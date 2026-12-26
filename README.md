@@ -336,6 +336,8 @@ See [`docs/RELEASE.md`](docs/RELEASE.md) for the full procedure.
 | [`docs/SECURITY.md`](docs/SECURITY.md) | Threat model, secret handling, privilege isolation, prompt-injection boundaries, supply chain. |
 | [`docs/RELEASE.md`](docs/RELEASE.md) | Versioning, release artifact plan, GitHub Release process, reproducibility. |
 | [`docs/IMPLEMENTATION_STATUS.md`](docs/IMPLEMENTATION_STATUS.md) | Authoritative evidence-backed status ledger and audit gates. |
+| [`docs/HANDOVER_TSECBENCH_V1.md`](docs/HANDOVER_TSECBENCH_V1.md) | Tsecbench v1 first local-agent evaluation handover: results (20000/23000), fixed defects, score gaps, code anchors. |
+| [`docs/CLAUDE_IMPROVE_PROMPT.md`](docs/CLAUDE_IMPROVE_PROMPT.md) | Ready-to-paste goal prompt for the next improvement session. |
 | [`docs/CLAUDE_DISPATCH.md`](docs/CLAUDE_DISPATCH.md) | Workstream split and milestones (historical planning input). |
 | [`docs/LEAD_REVIEW_NOTES.md`](docs/LEAD_REVIEW_NOTES.md) | Pre-integration review notes and git hygiene actions. |
 | [`CHANGELOG.md`](CHANGELOG.md) | Notable changes per version. |
