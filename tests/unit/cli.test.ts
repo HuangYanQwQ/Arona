@@ -330,3 +330,15 @@ describe("CLI solve", () => {
     expect(r.stderr).not.toContain(FAKE_KEY);
   });
 });
+
+describe("solve flag parsing helpers", () => {
+  it("parseNonNegativeInt keeps 0 and rejects malformed/negative values", async () => {
+    const { parseNonNegativeInt } = await import("../../src/index.js");
+    expect(parseNonNegativeInt("0", 5)).toBe(0);
+    expect(parseNonNegativeInt("12", 5)).toBe(12);
+    expect(parseNonNegativeInt("-3", 5)).toBe(5);
+    expect(parseNonNegativeInt("abc", 5)).toBe(5);
+    expect(parseNonNegativeInt("", 5)).toBe(5);
+    expect(parseNonNegativeInt(" 7 ", 5)).toBe(7);
+  });
+});

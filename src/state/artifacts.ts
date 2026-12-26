@@ -10,6 +10,7 @@ import { closeSync, existsSync, lstatSync, openSync, readSync, readdirSync, real
 import { isAbsolute, join, normalize, relative, resolve } from "node:path";
 import type { AronaServices, StorageManager } from "../contracts.js";
 import { sha256Hex, type ArtifactRow, type EvidenceRow } from "./db.js";
+import { CHALLENGES_DIR_NAME, stableChallengeLogsRoot, stableChallengeWorkspaceRoot } from "./layout.js";
 
 export type QuotaScope = "per_task" | "total";
 
@@ -97,16 +98,16 @@ function listFilesRecursive(dir: string, out: string[], depth = 0): void {
 
 export function createStorageManager(deps: StorageManagerDeps): StorageManager {
   const { services } = deps;
-  const { config, db, runId } = services;
+  const { config, db } = services;
   const perTaskLimitBytes = Math.floor(config.runtime.perTaskStorageMb * 1024 * 1024);
   const totalLimitBytes = Math.floor(config.runtime.totalStorageMb * 1024 * 1024);
   const now = deps.now ?? (() => Date.now());
   const ts = (): string => new Date(now()).toISOString();
 
-  const challengeWorkspaceRoot = (challengeId: string): string =>
-    join(config.runtime.workspaceDir, runId, challengeId);
-  const challengeLogsRoot = (challengeId: string): string =>
-    join(config.runtime.stateDir, "logs", runId, challengeId);
+  // Stable per-challenge layout (shared with the scheduler); keyed by challengeId, not runId,
+  // so artifacts/handoffs persist across retry rounds in new processes.
+  const challengeWorkspaceRoot = (challengeId: string): string => stableChallengeWorkspaceRoot(config, challengeId);
+  const challengeLogsRoot = (challengeId: string): string => stableChallengeLogsRoot(config, challengeId);
 
   const allowedRoots = (challengeId: string): string[] => {
     const roots: string[] = [];
@@ -204,10 +205,12 @@ export function createStorageManager(deps: StorageManagerDeps): StorageManager {
     }
 
     // Also sweep untracked files in each challenge workspace's scratch/ and tmp/ directories.
-    const runDir = join(config.runtime.workspaceDir, runId);
+    // Stable layout: ARONA_WORKSPACE_DIR/challenges/<challengeId>. Legacy per-run dirs are not
+    // swept here (old runs are isolated and cleaned by the operator).
+    const challengesDir = join(config.runtime.workspaceDir, CHALLENGES_DIR_NAME);
     let challengeDirs: string[] = [];
     try {
-      challengeDirs = readdirSync(runDir, { withFileTypes: true })
+      challengeDirs = readdirSync(challengesDir, { withFileTypes: true })
         .filter((d) => d.isDirectory())
         .map((d) => d.name)
         .sort();
@@ -225,6 +228,8 @@ export function createStorageManager(deps: StorageManagerDeps): StorageManager {
           const norm = normalize(f);
           if (trackedPaths.has(norm) || trackedPaths.has(safeRealpath(norm) ?? "")) continue;
           if (protectedPaths.has(norm)) continue;
+          // Supervisor-owned handoff area (root-only) is never swept by GC.
+          if (norm.includes("/.arona-supervisor/") || norm.endsWith("/.arona-supervisor")) continue;
           try {
             const st = lstatSync(f);
             if (!st.isFile()) continue;

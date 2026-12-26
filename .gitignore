@@ -35,6 +35,8 @@ crates/*/bin/
 # Tests & build scratch
 /.tmp/
 /tmp/
+__pycache__/
+*.pyc
 .DS_Store
 *.swp
 

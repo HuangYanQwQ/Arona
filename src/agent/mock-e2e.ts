@@ -386,7 +386,10 @@ export async function runMockE2E(opts: MockE2EOptions = {}): Promise<MockE2EResu
     const allSubmissions = db.prepare("SELECT * FROM submissions").all() as Array<{ inferred_result: string; challenge_id: string }>;
     const accepted = allSubmissions.filter((s) => s.inferred_result === "accepted").length;
     const rejections = allSubmissions.filter((s) => s.inferred_result === "rejected" || s.inferred_result === "gate_rejected").length;
-    const evidenceRows = db.prepare("SELECT * FROM evidence").all() as Array<{ id: string }>;
+    const evidenceRows = db.prepare("SELECT * FROM evidence").all() as Array<{ id: string; snippet: string }>;
+    // Proves the sandboxed executor really ran and returned the lab output (catches broken
+    // outputDir permissions such as INVALID_OUTPUT_DIR in root/real-exec mode).
+    const evidenceHasLabOutput = evidenceRows.some((e) => typeof e.snippet === "string" && e.snippet.includes(flag));
     const jobRows = db.prepare("SELECT * FROM jobs").all() as Array<{ status: string; role: string }>;
     const sessionRows = db.prepare("SELECT role, status, turns, tokens_in, tokens_out FROM sessions").all() as Array<{ role: string; status: string; turns: number; tokens_in: number; tokens_out: number }>;
     const challengeRows = db.listChallenges(runId) as Array<{ unique_code: string; status: string; flags_correct: number | null }>;
@@ -418,6 +421,7 @@ export async function runMockE2E(opts: MockE2EOptions = {}): Promise<MockE2EResu
       benchmarkServer.state.started.includes("mock_web_lab") &&
       benchmarkServer.state.closed.includes("mock_web_lab") &&
       evidenceRows.length >= 1 &&
+      evidenceHasLabOutput &&
       sessionRows.some((s) => s.role === "commander" && s.status === "completed") &&
       sessionRows.some((s) => s.role === "specialist") === (jobRows.length > 0) && // delegation only if tools included it
       !secretLeak &&

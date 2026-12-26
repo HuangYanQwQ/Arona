@@ -66,4 +66,20 @@ describe("AronaDb", () => {
     ).toThrow("boom");
     expect(db.getChallenge("run1", "c2")).toBeUndefined();
   });
+
+  it("upsertChallenge keeps flags_correct/flags_total monotonic across stale list snapshots", () => {
+    db.createRun("run1", {});
+    db.upsertChallenge("run1", "c1", { unique_code: "c1" }, 4, 2);
+    // A later retry round re-upserts the initial snapshot (flagsCorrect=0): must not regress.
+    db.upsertChallenge("run1", "c1", { unique_code: "c1", refreshed: true }, 4, 0);
+    expect(db.getChallenge("run1", "c1")!.flags_correct).toBe(2);
+    // A fresher observation advances the baseline; null values never erase known counts.
+    db.upsertChallenge("run1", "c1", { unique_code: "c1", refreshed: true }, 4, 3);
+    expect(db.getChallenge("run1", "c1")!.flags_correct).toBe(3);
+    // raw_json is refreshed from the latest observation.
+    expect(db.getChallenge("run1", "c1")!.raw_json).toContain("refreshed");
+    db.upsertChallenge("run1", "c1", {}, null, null);
+    expect(db.getChallenge("run1", "c1")!.flags_total).toBe(4);
+    expect(db.getChallenge("run1", "c1")!.flags_correct).toBe(3);
+  });
 });

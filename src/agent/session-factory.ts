@@ -307,8 +307,20 @@ export async function createAronaSession(deps: SessionFactoryDeps, args: CreateS
   const retryMax = Number.parseInt(process.env.ARONA_PI_RETRY_MAX ?? "3", 10);
   const retryBase = Number.parseInt(process.env.ARONA_PI_RETRY_BASE_MS ?? "2000", 10);
   const httpTimeout = Number.parseInt(process.env.ARONA_PI_HTTP_TIMEOUT_MS ?? "600000", 10);
+  // Long-task compaction (P2 evaluation): off by default to keep local tests deterministic, but
+  // configurable for long-running solves (e.g. 1M-context tasks with many tool turns) via
+  // ARONA_PI_COMPACTION_ENABLED=1 with optional reserve/keepRecent token settings. Pi's compaction
+  // summarizes old turns and preserves a recent tail; the supervisor handoff (artifacts/plan.md)
+  // remains the primary cross-round state, so compaction is an optional in-run safety valve.
+  const compactionEnabled = process.env.ARONA_PI_COMPACTION_ENABLED === "1";
+  const compactionReserve = Number.parseInt(process.env.ARONA_PI_COMPACTION_RESERVE_TOKENS ?? "16384", 10);
+  const compactionKeepRecent = Number.parseInt(process.env.ARONA_PI_COMPACTION_KEEP_RECENT_TOKENS ?? "20000", 10);
   const settings = SettingsManager.inMemory({
-    compaction: { enabled: false },
+    compaction: {
+      enabled: compactionEnabled,
+      reserveTokens: Number.isFinite(compactionReserve) ? Math.max(0, compactionReserve) : 16384,
+      keepRecentTokens: Number.isFinite(compactionKeepRecent) ? Math.max(0, compactionKeepRecent) : 20000,
+    },
     retry: {
       enabled: retryEnabled,
       maxRetries: Number.isFinite(retryMax) ? Math.max(0, retryMax) : 3,

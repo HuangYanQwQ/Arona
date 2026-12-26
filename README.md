@@ -188,6 +188,14 @@ values only. No URL query strings, userinfo, tokens, or keys are ever printed by
 | `ARONA_TOOL_UID`, `ARONA_TOOL_GID` | `10002` in `.env.example` | Default tool identity (config fallback: first UID above `ARONA_TOOL_UID_MIN`); never 0 or a system UID. Per-task UIDs are allocated from `ARONA_TOOL_UID_MIN`..`ARONA_TOOL_UID_MAX` (default `20000`..`29999`). |
 | `ARONA_TOOL_UID_MIN`, `ARONA_TOOL_UID_MAX` | `20000`, `29999` | Per-task UID allocation range; never 0 or system UIDs. |
 | `ARONA_ALLOW_NONROOT_DEV` | unset | `1` allows non-root development runs without privilege drop. **Never set in production.** |
+| `ARONA_MODEL_RECOVERY_MAX_ATTEMPTS` | `8` | 0 .. 64; recovery continuation attempts after transient model/gateway errors (403 HTML/5xx/429/stream resets). 0 disables recovery. |
+| `ARONA_MODEL_RECOVERY_BASE_MS` | `2000` | 0 .. 600000; base exponential backoff between recovery attempts (ms). |
+| `ARONA_MODEL_RECOVERY_MAX_DELAY_MS` | `60000` | 0 .. 600000; backoff cap (ms); attempts are also bounded by the task deadline. |
+| `ARONA_DELEGATE_DEADLINE_CAP_SECONDS` | `480` | 30 .. 3600; per-specialist wall-clock cap (also bounded by the parent task deadline). |
+| `ARONA_DELEGATE_MAX_TURNS` | `60` | 5 .. 400; per-specialist turn cap. |
+| `ARONA_DELEGATE_MAX_TOKENS` | `1000000` | 50000 .. 12000000; per-specialist input+output token cap. |
+| `ARONA_PI_RETRY_ENABLED`, `ARONA_PI_RETRY_MAX`, `ARONA_PI_RETRY_BASE_MS`, `ARONA_PI_HTTP_TIMEOUT_MS` | unset/`3`/`2000`/`600000` | Pi's built-in transient retry (enabled with `ARONA_PI_RETRY_ENABLED=1`) and provider request timeout. |
+| `ARONA_PI_COMPACTION_ENABLED`, `ARONA_PI_COMPACTION_RESERVE_TOKENS`, `ARONA_PI_COMPACTION_KEEP_RECENT_TOKENS` | `0`/`16384`/`20000` | Optional in-run Pi compaction for very long tasks; off by default (deterministic tests, supervisor handoff remains primary cross-round state). |
 
 ### Operational variables used by scripts/tests only
 

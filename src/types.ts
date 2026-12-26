@@ -79,6 +79,7 @@ export type SchedulerState =
   | "ACTIVE"
   | "SUBMITTING"
   | "COMPLETED"
+  | "PARTIAL"
   | "CAPACITY_WAIT"
   | "BUDGET_EXHAUSTED"
   | "FAILED_RETRYABLE"

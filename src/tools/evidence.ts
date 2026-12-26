@@ -12,6 +12,7 @@ import type { AronaServices, EvidenceRecordLike, EvidenceService, WorkspaceLayou
 import type { EvidenceConfidence, EvidenceKind, ExecResult } from "../types.js";
 import type { Redactor } from "../state/redact.js";
 import { nowIso, randomId, sha256Hex, type EvidenceRow } from "../state/db.js";
+import { stableChallengeLogsRoot, stableChallengeWorkspaceRoot } from "../state/layout.js";
 
 export const MAX_SNIPPET_BYTES = 4096;
 export const TRUNCATION_MARKER = "…[truncated]";
@@ -120,11 +121,11 @@ function sha256File(path: string): string {
 
 export function createEvidenceService(deps: EvidenceServiceDeps): EvidenceService {
   const { services } = deps;
-  const { config, db, runId } = services;
+  const { config, db } = services;
   const redactor: Redactor = deps.redactor ?? services.redactor;
 
-  const ks = config.runtime.stateDir;
-  const workspaceRootFor = (challengeId: string): string => join(config.runtime.workspaceDir, runId, challengeId);
+  // Stable per-challenge layout shared with scheduler/storage (see src/state/layout.ts).
+  const workspaceRootFor = (challengeId: string): string => stableChallengeWorkspaceRoot(config, challengeId);
 
   const makeSnippet = (raw: string, wasTruncated = false): string => {
     const redacted = redactor.redactString(raw);
@@ -148,7 +149,7 @@ export function createEvidenceService(deps: EvidenceServiceDeps): EvidenceServic
   const readArtifactPath = (challengeId: string, artifactPath: string): { path?: string } => {
     if (!artifactPath || artifactPath.includes("\0")) return {};
     const wsRoot = realpathOrUndefined(workspaceRootFor(challengeId)) ?? resolve(workspaceRootFor(challengeId));
-    const logsRoot = realpathOrUndefined(join(ks, "logs", runId, challengeId)) ?? resolve(ks, "logs", runId, challengeId);
+    const logsRoot = realpathOrUndefined(stableChallengeLogsRoot(config, challengeId)) ?? resolve(stableChallengeLogsRoot(config, challengeId));
     const candidate = isAbsolute(artifactPath) ? resolve(artifactPath) : resolve(wsRoot, artifactPath);
     const real = realpathOrUndefined(candidate);
     if (!real) return {};

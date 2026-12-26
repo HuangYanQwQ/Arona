@@ -69,14 +69,29 @@ export function allocateTaskBudget(runDeadline: RunDeadline, nowMs: number, pend
   };
 }
 
+/**
+ * Session turn/token soft limits for a granted wall-clock window (seconds).
+ *
+ * Calibration (v1 eval follow-up): with thinking=max, a single model step plus tool calls
+ * averages ~10–25s; long 14–30 minute tasks were hitting the old `granted/25+4` turn cap
+ * (~40–60 turns) before the wall clock ran out. The formula below gives roughly one turn per
+ * 8s plus headroom, clamped to [12, 240] turns; tokens scale at 8k/s clamped to [400k, 24M].
+ * These are SOFT thresholds (SessionBudget hard limits are 1.25x turns / 1.5x tokens and the
+ * task deadline watchdog is always authoritative).
+ */
+export function computeSessionLimits(grantedSeconds: number): { maxTurns: number; maxTokens: number } {
+  const s = Math.max(1, Math.min(7 * 24 * 3600, Math.floor(grantedSeconds)));
+  const maxTurns = Math.max(12, Math.min(240, Math.floor(s / 8) + 8));
+  const maxTokens = Math.max(400_000, Math.min(24_000_000, s * 8_000));
+  return { maxTurns, maxTokens };
+}
+
 function estimateMaxTurns(grantedSeconds: number): number {
-  // 1 turn ≈ 20–60s with tool calls; allow headroom while keeping a hard stop.
-  return Math.max(4, Math.min(60, Math.floor(grantedSeconds / 25) + 4));
+  return computeSessionLimits(grantedSeconds).maxTurns;
 }
 
 function estimateMaxTokens(grantedSeconds: number): number {
-  // Conservative 120k tokens per turn-ish upper envelope, capped at 8M per commander.
-  return Math.max(200_000, Math.min(8_000_000, grantedSeconds * 4_000));
+  return computeSessionLimits(grantedSeconds).maxTokens;
 }
 
 export interface BudgetTracker {

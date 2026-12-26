@@ -23,7 +23,12 @@ export type ScriptedReply =
       reasoning?: string;
       model?: string;
       delayMs?: number;
+      /** Non-200 HTTP status to return instead of a normal reply (error injection). */
       httpStatus?: number;
+      /** Optional raw response body for the error response (e.g. a gateway HTML page). */
+      httpBody?: string;
+      /** Content-Type for httpBody (default text/html when httpBody is set, else application/json). */
+      httpContentType?: string;
     }
   | {
       kind: "toolCalls";
@@ -33,6 +38,8 @@ export type ScriptedReply =
       model?: string;
       delayMs?: number;
       httpStatus?: number;
+      httpBody?: string;
+      httpContentType?: string;
     };
 
 export interface RecordedChatRequest {
@@ -357,7 +364,13 @@ export async function createMockOpenAIServer(script: ScriptedReply[] | ((req: Re
         return;
       }
       if (reply.httpStatus && reply.httpStatus !== 200) {
-        sendError(res, reply.httpStatus, "scripted error", "server_error");
+        if (reply.httpBody !== undefined) {
+          const contentType = reply.httpContentType ?? "text/html; charset=utf-8";
+          res.writeHead(reply.httpStatus, { "content-type": contentType, "content-length": Buffer.byteLength(reply.httpBody) });
+          res.end(reply.httpBody);
+        } else {
+          sendError(res, reply.httpStatus, "scripted error", "server_error");
+        }
         return;
       }
       const model = rec.model ?? "mock-model";

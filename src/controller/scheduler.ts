@@ -8,6 +8,7 @@ import type { ChallengeContext, CommanderOutcome, CommanderRunner, WorkspaceLayo
 import { mkdirSync, chmodSync, chownSync } from "node:fs";
 import { join } from "node:path";
 import type { AronaConfig } from "../config.js";
+import { CHALLENGES_DIR_NAME, stableWorkspaceLayout } from "../state/layout.js";
 
 export interface SchedulerDeps {
   config: AronaConfig;
@@ -23,7 +24,7 @@ export interface SchedulerDeps {
 
 export interface ScheduledTaskResult {
   uniqueCode: string;
-  status: "completed" | "budget_exhausted" | "failed" | "aborted" | "capacity" | "skipped";
+  status: "completed" | "partial" | "budget_exhausted" | "failed" | "aborted" | "capacity" | "skipped";
   flagsAccepted: number;
   flagsSubmitted: number;
   summary: string;
@@ -55,6 +56,8 @@ export interface SchedulerOptions {
   retryUnfinished?: boolean;
   /** Optional per-task retry limit when retryUnfinished is true. */
   maxRoundsPerChallenge?: number;
+  /** Delay (ms) between retry rounds; defaults to min(5000, remaining). Capped by remaining time. */
+  roundGapMs?: number;
   /**
    * Pre-started addresses (from an external driver such as the Python SDK which already called
    * start_challenge). When set, the scheduler skips benchmark start and never closes (the
@@ -256,7 +259,9 @@ export class Scheduler {
           const timeLeft = runDeadline.deadlineMs - runDeadline.teardownReserveMs - this.#now();
           if (timeLeft < 15_000) break;
           // A short gap lets platform-side state settle; clamp to remaining time.
-          await this.#sleep(Math.min(5000, Math.max(0, timeLeft - 1000)));
+          const configuredGap = this.#opts.roundGapMs;
+          const gapMs = typeof configuredGap === "number" && Number.isFinite(configuredGap) ? Math.max(0, configuredGap) : 5000;
+          await this.#sleep(Math.min(gapMs, Math.max(0, timeLeft - 1000)));
           if (this.aborted || signal.aborted) break;
           for (const ch of unfinishedPool.splice(0, unfinishedPool.length)) {
             const used = roundsUsed.get(ch.uniqueCode) ?? 0;
@@ -415,29 +420,31 @@ export class Scheduler {
 
       const internalId = safeIdFrom(code);
       const challengeId = internalId;
-      const challengeRoot = join(config.runtime.workspaceDir, runId, challengeId);
-      workspace = {
-        root: challengeRoot,
-        scratch: join(challengeRoot, "scratch"),
-        artifacts: join(challengeRoot, "artifacts"),
-        home: join(challengeRoot, "home"),
-        tmp: join(challengeRoot, "tmp"),
-        logs: join(config.runtime.stateDir, "logs", runId, challengeId),
-      };
+      // Stable per-challenge workspace (across runs/rounds): artifacts produced in an earlier
+      // round remain visible to the next round's commander. Tool UID owns it; root-owned state
+      // dirs (sessions/logs/handoff) are separate.
+      workspace = stableWorkspaceLayout(config, challengeId);
       for (const dir of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp, workspace.logs, join(config.runtime.stateDir, "sessions")]) {
         mkdirSync(dir, { recursive: true, mode: 0o700 });
       }
       // Make the workspace reachable and writable for the per-task tool UID.
-      // - Ancestors (workspaceDir, per-run dir) need execute/traverse permission so the dropped
-      //   UID can fchdir() and resolve paths; they stay root-owned (0711: traverse only).
-      // - The per-challenge root and its subdirs are chowned to the tool UID (0750).
+      // - Ancestors (workspaceDir, challenges/ dir, state/logs/ and state/logs/challenges/ dirs)
+      //   need traverse permission so the dropped UID can fchdir()/resolve workspace paths; they
+      //   stay root-owned (0711: traverse only).
+      // - The per-challenge root and its writable subdirs are chowned to the tool UID (0750).
+      // - The exec output logs dir stays ROOT-owned 0750: arona-exec runs as the supervisor euid
+      //   (root) and requires outputDir to be owned by its euid and not group/world writable
+      //   (crates/arona-exec protocol.rs resolve_fs). It must also stay unreadable/writable by
+      //   the tool UID so it cannot tamper with saved stdout/stderr artifacts.
       const uid = config.isolation.toolUid;
       const gid = config.isolation.toolGid;
       const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
       try {
-        // Always ensure ancestors are traversable (even when running as dev user for local tests).
-        const runDir = join(config.runtime.workspaceDir, runId);
-        for (const d of [config.runtime.workspaceDir, runDir]) {
+        // Always ensure workspace ancestors are traversable (even when running as dev user for
+        // local tests). The state/logs tree is supervisor/root-only and is NOT touched here
+        // (state/logs stays 0700; only the workspace tree needs 0711 traverse).
+        const challengesDir = join(config.runtime.workspaceDir, CHALLENGES_DIR_NAME);
+        for (const d of [config.runtime.workspaceDir, challengesDir]) {
           try { chmodSync(d, 0o711); } catch { /* best effort */ }
         }
         if (isRoot) {
@@ -445,12 +452,17 @@ export class Scheduler {
             chownSync(dir, uid, gid);
             chmodSync(dir, 0o750);
           }
-          // The workspace root parent (run dir) stays root-owned 0711; challenge root 0750 owned by tool UID.
           try { chmodSync(workspace.root, 0o750); } catch { /* best effort */ }
+          // Root-owned, not group/world writable, owned by root (arona-exec euid).
+          try {
+            chownSync(workspace.logs, 0, 0);
+            chmodSync(workspace.logs, 0o750);
+          } catch { /* best effort */ }
         } else {
           for (const dir of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp]) {
             chmodSync(dir, 0o750);
           }
+          try { chmodSync(workspace.logs, 0o750); } catch { /* best effort */ }
         }
       } catch (e) {
         logger.warn("workspace permission setup failed", { challenge: code, error: e instanceof Error ? e.message : String(e) });
@@ -507,6 +519,21 @@ export class Scheduler {
 
       // Derive final state from runner outcome.
       let finalStatus = outcome.status;
+      // Defense in depth: never mark COMPLETED while a known flags_total is unmet (unless the
+      // platform already reported completion for this challenge).
+      const knownTotal = (() => {
+        const t = typeof challenge.flagsTotal === "number" && challenge.flagsTotal > 0 ? challenge.flagsTotal : null;
+        if (t !== null) return t;
+        try {
+          const row = db.getChallenge(runId, code);
+          return row && typeof row.flags_total === "number" && row.flags_total > 0 ? row.flags_total : null;
+        } catch {
+          return null;
+        }
+      })();
+      if (finalStatus === "completed" && knownTotal !== null && outcome.flagsAccepted < knownTotal && challenge.isCompleted !== true) {
+        finalStatus = "partial";
+      }
       if (finalStatus === "failed" && outcome.error === "AuthError") {
         db.updateChallengeStatus(runId, code, "FAILED_TERMINAL", { error: outcome.error });
         results.push({ uniqueCode: code, status: "failed", flagsAccepted: 0, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error });
@@ -514,6 +541,9 @@ export class Scheduler {
       } else if (finalStatus === "completed") {
         db.updateChallengeStatus(runId, code, "COMPLETED");
         results.push({ uniqueCode: code, status: "completed", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary });
+      } else if (finalStatus === "partial") {
+        db.updateChallengeStatus(runId, code, "PARTIAL", { error: outcome.error ?? "INCOMPLETE_FLAGS" });
+        results.push({ uniqueCode: code, status: "partial", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error ?? "INCOMPLETE_FLAGS" });
       } else if (finalStatus === "budget_exhausted" || finalStatus === "aborted") {
         db.updateChallengeStatus(runId, code, "BUDGET_EXHAUSTED", { error: outcome.error ?? null });
         results.push({ uniqueCode: code, status: finalStatus === "budget_exhausted" ? "budget_exhausted" : "aborted", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error });
@@ -522,7 +552,8 @@ export class Scheduler {
         results.push({ uniqueCode: code, status: "failed", flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, summary: outcome.summary, error: outcome.error });
       }
       // Track unfinished challenges for retry rounds when the run is in retry mode.
-      if (outcome.status !== "completed" && unfinishedPool && !this.aborted) {
+      // Partial progress (some flags accepted, total not yet reached) must also be retried.
+      if (finalStatus !== "completed" && finalStatus !== "capacity" && unfinishedPool && !this.aborted) {
         unfinishedPool.push(challenge);
       }
     } finally {

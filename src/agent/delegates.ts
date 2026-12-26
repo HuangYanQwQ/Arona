@@ -28,9 +28,13 @@ import { buildSpecialistPrompt, SPECIALIST_ROLES } from "../prompts/specialist.j
 import { truncateText } from "../prompts/system.js";
 
 export const MAX_DELEGATE_SUMMARY_BYTES = 8 * 1024;
-export const DEFAULT_JOB_DEADLINE_CAP_MS = 300_000; // 5 minutes per specialist unless parent budget is shorter
-export const DEFAULT_JOB_MAX_TURNS = 40;
-export const DEFAULT_JOB_MAX_TOKENS = 500_000;
+// Defaults raised after the v1 eval review: deep binary/web specialist jobs were hitting the
+// old 5m / 40 turns / 500k tokens caps before finishing. Configurable via ARONA_DELEGATE_*
+// (config.runtime.delegate); safety boundaries (depth 1, queue cap, parent deadline, no
+// submit) are unchanged.
+export const DEFAULT_JOB_DEADLINE_CAP_MS = 480_000; // 8 minutes per specialist unless parent budget is shorter
+export const DEFAULT_JOB_MAX_TURNS = 60;
+export const DEFAULT_JOB_MAX_TOKENS = 1_000_000;
 const MAX_JOB_TASK_BYTES = 8 * 1024;
 const MAX_CONTEXT_HINT_BYTES = 4 * 1024;
 const MAX_ERROR_BYTES = 500;

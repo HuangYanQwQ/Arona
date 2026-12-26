@@ -55,6 +55,33 @@ curl -sS -o artifacts/<host>_404.body -w '404code=%{http_code} 404size=%{size_do
 - Treat every fingerprint as a *hypothesis*: confirm by observing behavior (routing rules, extension handling, error format, default paths).
 - A WAF/CDN signal changes throttling, encoding, and header handling. Switch to the `evasion-and-payload-encoding` skill rather than increasing request rate.
 
+### 2.1 Modern JS frameworks: React/Next.js App Router, RSC, Server Actions, Remix/Nuxt/Vite
+
+Modern frontends often render routes, API handlers, and mutation endpoints without a classic navigation map. Fingerprint and enumerate them generically (no version-specific exploit payloads):
+
+- **Identify the framework and router style** from headers/HTML/assets:
+  - Next.js: `X-Powered-By: Next.js`, `/_next/static/...`, `__NEXT_DATA__` (Pages Router), `self.__next_f.push(...)` inline chunks (App Router streaming RSC), `x-nextjs-*` headers, build id in `/_next/static/<buildId>/_buildManifest.js` or `/_next/static/<buildId>/_ssgManifest.js`.
+  - React 18/19 + Vite/CRA: `<script type="module" src="/assets/index-*.js">`, `vite` in dev (`/@vite/client`), `__webpack_require__`/`webpackChunk*` bundles.
+  - Remix/React Router: `__remixManifest`, `/build/entry.client-*.js`, `?index` data requests, `_root.data` URLs.
+  - Nuxt: `__NUXT__`, `/_nuxt/entry.*.js`, `/_payload.json?`.
+  - Astro/SvelteKit: `/_astro/`, `data-sveltekit-*` attributes, `__data.json`.
+  - Old-style Next `__NEXT_DATA__` (Pages Router): `{"props":...,"query":...,"buildId":...}` carries server-rendered route props — inspect it for hidden routes/IDs.
+- **RSC / App Router probing**:
+  - Fetch a page with `curl` and look for `RSC: 1` request-header behavior: `curl -sS -D - -H 'RSC: 1' <target>/` (also try `Next-Router-State-Tree` and `Next-Url` headers captured from page navigation); responses are text/x-component flight payloads that contain route segments, component names, and server-referenced action ids.
+  - Enumerate route entries from the RSC payload / build manifest and from `Link`/router prefetch URLs; treat each route segment as a probe target.
+  - Server-side data endpoints: `/_next/data/<buildId>/<path>.json` (Pages Router) and RSC requests with the matching router state (App Router).
+  - Check static assets for source maps: `/_next/static/chunks/*.js` + `.map`, `/_next/static/<buildId>/_buildManifest.js`, `/_next/static/<buildId>/_ssgManifest.js`, `/build/*.map` — a present `.map` reveals server/client module paths and sometimes secrets/config.
+- **Server Actions / mutation endpoints (generic)**:
+  - Extract action IDs from HTML/JS chunks: look for `createServerReference("<id>"...)`, `$F`/`$Q` encoded ids, `use server` compiled bindings, and `Next-Action` references. Also list `form action=...` and fetch/XHR/mutation URLs in bundles.
+  - Probe an action like a normal endpoint: `curl -sS -D - -X POST -H 'Next-Action: <id>' -H 'Accept: text/x-component' -H 'Content-Type: multipart/form-data' --form-string '1_x=<value>' <target>/` (also try JSON/four-part form field shapes if the response expects them); capture status, headers and flight/text body. Note that an invalid action id or missing args usually returns a parseable error which distinguishes it from 404.
+  - Server Actions are public HTTP endpoints: test for missing auth/role checks, IDOR by swapping object ids in args, mass assignment, and trusting client-provided values. Look at the RSC payload/JS for the action's argument names/types.
+  - Route handlers / API routes: `/api/*`, `/api/:path*` — enumerate from JS bundles (`fetch("/api/...")`), RSC payload, and common names for the observed framework (`/api/auth`, `/api/login`, `/api/session`, `/api/upload`, `/api/health`, `/api/config`, `/api/flag` only if hinted by the page/task, not a wordlist guess).
+- **Middleware and rewrite behavior**: compare `GET` vs `HEAD`, trailing slash, `x-middleware-rewrite`/`x-nextjs-rewritten-path` response headers, and `?_rsc=` / fixed `RSC` requests; middleware may gate paths differently from direct asset access.
+- **Session/auth cookie and cache checks**: inspect `Set-Cookie` attributes (`Secure`, `HttpOnly`, `SameSite`, `Path`), `Cache-Control`/`Vary` on RSC vs HTML responses, and whether personalized content is cached at the edge.
+- **SSRF / redirect surfaces**: route handlers that fetch URLs from query/body, `redirect()` inputs, image optimizers (`/_next/image?url=...`) and preview endpoints are common generic SSRF/open-redirect candidates; test with in-scope targets only (e.g. an address you are authorized to reach such as the target's own loopback or another assigned host) and observe response timing/body/headers.
+- **Client bundle analysis**: download referenced chunks to `artifacts/js_<host>/` and grep for `fetch(`, `axios`, `/api/`, `action`, `token`, `secret`, `graphql`, `ws://`, `wss://`, `sourceMappingURL`, endpoint paths and route names. Deduplicate URLs into `artifacts/endpoints_<host>.txt` and test each with the appropriate method/headers instead of scanning blindly.
+- Keep all probing bounded (a handful of requests per route) and evidence-driven: an endpoint is only confirmed after you capture the request, the response, and (for auth/IDOR) a baseline comparison with a different role/id.
+
 ## 3. Content and directory discovery
 
 Use a generic, bundled wordlist (`<wordlist>`), never a task-specific or historical list. Keep request rates low; stop early if the target degrades.

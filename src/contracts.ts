@@ -50,13 +50,18 @@ export interface ChallengeContext {
 }
 
 export interface CommanderOutcome {
-  status: "completed" | "budget_exhausted" | "failed" | "aborted" | "capacity";
+  /**
+   * "completed": all flags confirmed (or platform completed / unknown total with progress).
+   * "partial": some flags accepted (or commander reported completion) but flags_total is known
+   *            and not yet reached; the scheduler keeps the challenge retryable.
+   */
+  status: "completed" | "partial" | "budget_exhausted" | "failed" | "aborted" | "capacity";
   flagsAccepted: number;
   flagsSubmitted: number;
   /** Short human summary (redacted). */
   summary: string;
   evidenceIds: string[];
-  /** Error classification when status is failed. */
+  /** Error classification when status is failed/partial (e.g. INCOMPLETE_FLAGS, MODEL_ERROR_UNRECOVERED). */
   error?: string;
 }
 
@@ -124,7 +129,13 @@ export interface SubmissionGate {
   submit(challengeId: string, uniqueCode: string, input: SubmitFlagInput, ctx: { deadlineMs?: number; signal?: AbortSignal }): Promise<{
     receipt: SubmissionReceipt;
     message: string;
+    /** Remaining real submission attempts for this challenge after this call (when supported). */
+    attemptsRemaining?: number;
+    /** Effective per-challenge submission limit (when supported). */
+    attemptsLimit?: number;
   }>;
+  /** Remaining attempts/limit for a challenge (optional; used by arona_submit_flag/task_status). */
+  remainingAttempts?(challengeId: string, uniqueCode?: string): { remaining: number; limit: number } | undefined;
 }
 
 /** Storage quota manager. */
@@ -177,12 +188,12 @@ export interface ToolBuildDeps {
   sessionId: string;
   /** Present only for role === "commander". */
   delegate?: DelegateManager;
-  /** Commander callback used by arona_task_finish to signal intent to stop. */
-  onFinish?: (input: { status: "completed" | "budget_exhausted" | "failed"; summary: string }) => void;
+  /** Commander callback used by arona_task_finish to signal intent to stop. `partial` = incomplete flags handoff. */
+  onFinish?: (input: { status: "completed" | "budget_exhausted" | "failed" | "partial"; summary: string }) => void;
   /** Optional hook to inspect/record every tool event (toolCallId -> exec result) for evidence binding. */
   onToolEvent?: (event: { type: "start" | "end"; toolCallId: string; toolName: string; args?: unknown; isError?: boolean }) => void;
-  /** Optional status getter for arona_task_status. */
-  getStatus?: () => { status: string; flagsAccepted: number; flagsSubmitted: number; turns: number; remainingMs: number };
+  /** Optional status getter for arona_task_status (flagsAccepted = effective accepted incl. platform baseline). */
+  getStatus?: () => { status: string; flagsAccepted: number; flagsSubmitted: number; turns: number; remainingMs: number; flagsTotal?: number | null };
 }
 
 /**

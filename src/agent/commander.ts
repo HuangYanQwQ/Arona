@@ -24,7 +24,7 @@ import type { Logger } from "../logger.js";
 import type { JsonObject, SpecialistRole } from "../types.js";
 import type { AgentSessionEvent, ModelRuntime, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Model } from "@earendil-works/pi-ai/compat";
-import { SessionBudget } from "../controller/budgets.js";
+import { computeSessionLimits, SessionBudget } from "../controller/budgets.js";
 import { createAronaModelRuntime } from "./provider.js";
 import {
   createAronaSession,
@@ -35,7 +35,15 @@ import {
   type ToolFactory,
 } from "./session-factory.js";
 import { DelegateManagerImpl, DEFAULT_JOB_DEADLINE_CAP_MS } from "./delegates.js";
-import { buildTaskPrompt, truncateText } from "../prompts/system.js";
+import { buildTaskPrompt, MODEL_RECOVERY_PROMPT, truncateText } from "../prompts/system.js";
+import { readChallengeHandoff, writeChallengeHandoff } from "../state/layout.js";
+import {
+  classifyModelError,
+  MODEL_ERROR_UNRECOVERABLE,
+  MODEL_ERROR_UNRECOVERED,
+  recoveryDelayMs,
+  summarizeModelError,
+} from "./model-errors.js";
 
 const MAX_SUMMARY_BYTES = 4 * 1024;
 
@@ -73,6 +81,12 @@ export interface CommanderRunnerDeps {
   /** Optional auth dir override for provider creation (tests). */
   authDir?: string;
   /** Optional quiet flag: when false (default), logger emits event summaries only. */
+  /** Test overrides for model-error recovery timing (default: config.runtime.modelRecovery). */
+  modelRecoveryMaxAttempts?: number;
+  modelRecoveryBaseDelayMs?: number;
+  modelRecoveryMaxDelayMs?: number;
+  /** Injectable sleep for recovery backoff (tests). */
+  modelRecoverySleep?: (ms: number) => Promise<void>;
 }
 
 export interface ActiveChallenge {
@@ -193,10 +207,15 @@ export class CommanderRunnerImpl implements CommanderRunner {
     let tracker: ReturnType<typeof trackSessionUsage> | undefined;
     let watchdog: ReturnType<typeof setTimeout> | undefined;
     let abortController: AbortController | undefined;
-    let finishSignal: { status: "completed" | "budget_exhausted" | "failed"; summary: string; error?: string } | undefined;
+    let finishSignal: { status: "completed" | "budget_exhausted" | "failed" | "partial"; summary: string; error?: string } | undefined;
     let budgetExceeded = false;
     let signalAborted = false;
     let authError: string | undefined;
+    /** Last assistant message that ended with `stopReason:"error"` (cleared on success/abort). */
+    const lastAssistantError: { message: string | undefined } = { message: undefined };
+    /** Set when model-layer error recovery terminates (unrecovered transient or unrecoverable permanent). */
+    let modelFailure: { summary: string; error: string } | undefined;
+    let recoveryAttempts = 0;
     const active: ActiveChallenge = { finished: false };
     this.#active.set(challengeId, active);
 
@@ -230,6 +249,9 @@ export class CommanderRunnerImpl implements CommanderRunner {
             throw e;
           }
         },
+        ...(typeof rawSubmission.remainingAttempts === "function"
+          ? { remainingAttempts: (...args: Parameters<NonNullable<SubmissionGate["remainingAttempts"]>>) => rawSubmission.remainingAttempts!(...args) }
+          : {}),
       };
 
       // Check already-expired budget before starting the model loop.
@@ -254,20 +276,20 @@ export class CommanderRunnerImpl implements CommanderRunner {
         evidence,
         submission,
         storage,
-        ...(this.#deps.delegatePerJobDeadlineCapMs !== undefined ? { perJobDeadlineCapMs: this.#deps.delegatePerJobDeadlineCapMs } : { perJobDeadlineCapMs: DEFAULT_JOB_DEADLINE_CAP_MS }),
-        ...(this.#deps.delegatePerJobMaxTurns !== undefined ? { perJobMaxTurns: this.#deps.delegatePerJobMaxTurns } : {}),
-        ...(this.#deps.delegatePerJobMaxTokens !== undefined ? { perJobMaxTokens: this.#deps.delegatePerJobMaxTokens } : {}),
+        ...(this.#deps.delegatePerJobDeadlineCapMs !== undefined
+          ? { perJobDeadlineCapMs: this.#deps.delegatePerJobDeadlineCapMs }
+          : { perJobDeadlineCapMs: config.runtime.delegate.deadlineCapSeconds * 1000 || DEFAULT_JOB_DEADLINE_CAP_MS }),
+        ...(this.#deps.delegatePerJobMaxTurns !== undefined ? { perJobMaxTurns: this.#deps.delegatePerJobMaxTurns } : { perJobMaxTurns: config.runtime.delegate.maxTurns }),
+        ...(this.#deps.delegatePerJobMaxTokens !== undefined ? { perJobMaxTokens: this.#deps.delegatePerJobMaxTokens } : { perJobMaxTokens: config.runtime.delegate.maxTokens }),
         ...(this.#deps.skillsDir ? { skillsDir: this.#deps.skillsDir } : {}),
         ...(this.#deps.agentDirRoot ? { agentDirRoot: this.#deps.agentDirRoot } : {}),
       });
       active.manager = manager;
 
-      // Budget tracker derived from the task deadline (turns/tokens from a soft formula).
+      // Budget tracker derived from the task deadline (shared soft formula with budgets.ts).
       const grantedSeconds = Math.max(1, Math.floor((ctx.deadlineMs - Date.now()) / 1000));
-      const budget = new SessionBudget({
-        maxTurns: Math.max(8, Math.min(80, Math.floor(grantedSeconds / 20) + 8)),
-        maxTokens: Math.max(300_000, Math.min(12_000_000, grantedSeconds * 5_000)),
-      });
+      const limits = computeSessionLimits(grantedSeconds);
+      const budget = new SessionBudget({ maxTurns: limits.maxTurns, maxTokens: limits.maxTokens });
 
       // Status closure for arona_task_status.
       const submissionCounts = (): { accepted: number; submitted: number } => {
@@ -285,14 +307,36 @@ export class CommanderRunnerImpl implements CommanderRunner {
           return { accepted: 0, submitted: 0 };
         }
       };
-      const getStatus = (): { status: string; flagsAccepted: number; flagsSubmitted: number; turns: number; remainingMs: number } => {
+      // Effective accepted count: DB ledger accepted rows, or the platform-reported baseline
+      // (challenges.flags_correct, refreshed by list / submission gate) when higher.
+      const effectiveAccepted = (dbAccepted: number): number => {
+        try {
+          const row = db.getChallenge(ctx.runId, ctx.challenge.uniqueCode);
+          if (row && typeof row.flags_correct === "number" && row.flags_correct > dbAccepted) return row.flags_correct;
+        } catch {
+          /* best effort */
+        }
+        return dbAccepted;
+      };
+      const effectiveFlagsTotal = (): number | null => {
+        if (typeof ctx.challenge.flagsTotal === "number" && ctx.challenge.flagsTotal > 0) return ctx.challenge.flagsTotal;
+        try {
+          const row = db.getChallenge(ctx.runId, ctx.challenge.uniqueCode);
+          if (row && typeof row.flags_total === "number" && row.flags_total > 0) return row.flags_total;
+        } catch {
+          /* best effort */
+        }
+        return null;
+      };
+      const getStatus = (): { status: string; flagsAccepted: number; flagsSubmitted: number; turns: number; remainingMs: number; flagsTotal: number | null } => {
         const c = submissionCounts();
         return {
           status: Date.now() >= ctx.deadlineMs ? "budget_exhausted" : "active",
-          flagsAccepted: c.accepted,
+          flagsAccepted: effectiveAccepted(c.accepted),
           flagsSubmitted: c.submitted,
           turns: tracker?.turns ?? 0,
           remainingMs: Math.max(0, ctx.deadlineMs - Date.now()),
+          flagsTotal: effectiveFlagsTotal(),
         };
       };
 
@@ -300,7 +344,7 @@ export class CommanderRunnerImpl implements CommanderRunner {
         if (finishSignal) return;
         const summary = truncateText(services.redactor.redactString(String(input.summary ?? "")).trim(), MAX_SUMMARY_BYTES);
         finishSignal = {
-          status: input.status === "failed" ? "failed" : input.status === "budget_exhausted" ? "budget_exhausted" : "completed",
+          status: input.status === "failed" ? "failed" : input.status === "budget_exhausted" ? "budget_exhausted" : input.status === "partial" ? "partial" : "completed",
           summary,
         };
         logger.info("commander task_finish", { status: finishSignal.status });
@@ -404,9 +448,18 @@ export class CommanderRunnerImpl implements CommanderRunner {
             }
             if (budget.isHardExceeded()) triggerAbort("budget");
             else if (Date.now() >= ctx.deadlineMs) triggerAbort("budget");
-            if (msg.role === "assistant" && (msg.stopReason === "error" || msg.stopReason === "aborted")) {
-              if (msg.stopReason === "aborted") {
-                // external or budget abort; keep flags
+            if (msg.role === "assistant") {
+              if (msg.stopReason === "error") {
+                // Pi normalizes provider/gateway failures into an assistant message with
+                // stopReason "error" (session.prompt() resolves normally). Remember it so the
+                // driver loop can classify + recover instead of ending the task.
+                lastAssistantError.message = typeof msg.errorMessage === "string" ? msg.errorMessage : "";
+              } else if (msg.stopReason === "aborted") {
+                // external or budget abort; keep flags (and keep any prior error cleared)
+                lastAssistantError.message = undefined;
+              } else {
+                // Successful assistant turn: the prior transient error is resolved.
+                lastAssistantError.message = undefined;
               }
             }
           } else if (ev.type === "tool_execution_end") {
@@ -431,18 +484,138 @@ export class CommanderRunnerImpl implements CommanderRunner {
         }
       };
 
-      // Build initial task prompt and run the loop (unless already over budget/aborted).
+      // Build initial task prompt and drive the loop with bounded model-error recovery.
+      // Pi resolves normal provider/gateway failures as an assistant message with
+      // stopReason:"error" (and can also throw); both paths must not abandon remaining budget
+      // while the error is a transient transport/gateway class.
       if (!budgetExceeded && !signalAborted && !finishSignal) {
-        const initialPrompt = buildTaskPrompt(ctx.challenge, ctx.challenge.addresses);
-        try {
-          await session.prompt(initialPrompt);
-        } catch (e) {
-          // A prompt error is likely an auth/network failure at the model layer; record as failed.
-          const msg = services.redactor.redactString(e instanceof Error ? `${e.name}: ${e.message}` : String(e));
-          logger.error("commander prompt failed", { error: truncateText(msg, 500) });
-          if (!finishSignal && !budgetExceeded && !signalAborted) {
-            finishSignal = { status: "failed", summary: truncateText(msg, MAX_SUMMARY_BYTES), error: msg };
+        const recoveryCfg = config.runtime.modelRecovery;
+        const maxAttempts = Math.max(
+          0,
+          Math.floor(this.#deps.modelRecoveryMaxAttempts ?? recoveryCfg.maxAttempts),
+        );
+        const baseDelayMs = Math.max(0, Math.floor(this.#deps.modelRecoveryBaseDelayMs ?? recoveryCfg.baseDelayMs));
+        const maxDelayMs = Math.max(baseDelayMs, Math.floor(this.#deps.modelRecoveryMaxDelayMs ?? recoveryCfg.maxDelayMs));
+        const sleepFn = this.#deps.modelRecoverySleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+        const continuationPrompt = MODEL_RECOVERY_PROMPT;
+        const initialPrompt = (): string => {
+          const baselineAccepted = effectiveAccepted(submissionCounts().accepted);
+          const previousHandoff = readChallengeHandoff(config, challengeId);
+          return buildTaskPrompt(ctx.challenge, ctx.challenge.addresses, {
+            flagsAccepted: baselineAccepted,
+            ...(previousHandoff ? { previousHandoff } : {}),
+          });
+        };
+
+        const waitForDeadline = async (delayMs: number): Promise<"ok" | "expired" | "aborted"> => {
+          const remaining = ctx.deadlineMs - Date.now();
+          if (signalAborted || deterministicAbort) return "aborted";
+          if (remaining <= 0) return "expired";
+          // If the next attempt cannot run before the deadline, don't burn the remaining
+          // wall-clock sleeping: stop now and let the outcome report budget_exhausted.
+          if (delayMs >= remaining) return "expired";
+          // Interruptible backoff: wake early on the external abort signal or the task deadline
+          // (the watchdog sets `budgetExceeded`/`deterministicAbort` and resolves the race) so
+          // cleanup / scheduler drain never waits out a full backoff delay.
+          let onAbort: (() => void) | undefined;
+          let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+          const interrupted = new Promise<void>((resolve) => {
+            onAbort = () => resolve();
+            if (signal.aborted) {
+              resolve();
+              return;
+            }
+            signal.addEventListener("abort", onAbort, { once: true });
+            wakeTimer = setTimeout(resolve, Math.max(0, remaining));
+            wakeTimer.unref?.();
+          });
+          try {
+            await Promise.race([sleepFn(delayMs), interrupted]);
+          } finally {
+            if (wakeTimer) clearTimeout(wakeTimer);
+            if (onAbort) {
+              try {
+                signal.removeEventListener("abort", onAbort);
+              } catch {
+                /* ignore */
+              }
+            }
           }
+          if (signalAborted || deterministicAbort) return "aborted";
+          if (Date.now() >= ctx.deadlineMs) return "expired";
+          return "ok";
+        };
+
+        const handleModelFailure = async (rawMessage: string, thrown: boolean): Promise<"continue" | "stop"> => {
+          const safe = truncateText(services.redactor.redactString(rawMessage), MAX_ERROR_BYTES);
+          const classification = classifyModelError(rawMessage);
+          const canAttempt = classification === "recoverable" && recoveryAttempts < maxAttempts;
+          if (!canAttempt) {
+            if (classification === "permanent") {
+              // Permanent auth/request/quota/policy errors are never retried.
+              logger.error("model_error_unrecoverable", {
+                thrown,
+                summary: summarizeModelError(safe),
+              });
+              modelFailure = { summary: `model error (permanent): ${summarizeModelError(safe)}`, error: MODEL_ERROR_UNRECOVERABLE };
+            } else {
+              logger.error("model_error_unrecovered", {
+                thrown,
+                attempts: recoveryAttempts,
+                summary: summarizeModelError(safe),
+              });
+              modelFailure = {
+                summary: `model error: ${summarizeModelError(safe)} (after ${recoveryAttempts} recovery attempt(s))`,
+                error: MODEL_ERROR_UNRECOVERED,
+              };
+            }
+            return "stop";
+          }
+          recoveryAttempts += 1;
+          const delayMs = recoveryDelayMs(recoveryAttempts, baseDelayMs, maxDelayMs);
+          logger.warn("model_error_recovery", {
+            attempt: recoveryAttempts,
+            maxAttempts,
+            delayMs,
+            thrown,
+            summary: summarizeModelError(safe),
+          });
+          const waited = await waitForDeadline(delayMs);
+          if (waited === "expired") {
+            // Remaining budget is too small for another attempt (or deadline passed).
+            budgetExceeded = true;
+            return "stop";
+          }
+          if (waited === "aborted") {
+            // External signal abort: the outer outcome reports aborted.
+            return "stop";
+          }
+          return "continue";
+        };
+
+        let promptText = initialPrompt();
+        for (;;) {
+          if (finishSignal || budgetExceeded || signalAborted || deterministicAbort || modelFailure) break;
+          if (Date.now() >= ctx.deadlineMs) {
+            budgetExceeded = true;
+            break;
+          }
+          lastAssistantError.message = undefined;
+          let thrownMessage: string | undefined;
+          try {
+            await session.prompt(promptText);
+          } catch (e) {
+            // A thrown prompt error is a model/network/auth failure at the session layer.
+            thrownMessage = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+          }
+          if (finishSignal || budgetExceeded || signalAborted || deterministicAbort) break;
+          const errorMsg = thrownMessage ?? lastAssistantError.message;
+          if (errorMsg === undefined) break; // normal completion of this prompt
+          const decision = await handleModelFailure(errorMsg, thrownMessage !== undefined);
+          if (decision === "stop") break;
+          // Continue in the SAME session with a generic continuation message. Errored assistant
+          // turns are omitted from model projection by Pi; accepted flags/evidence remain in DB.
+          promptText = continuationPrompt;
         }
       }
 
@@ -450,21 +623,17 @@ export class CommanderRunnerImpl implements CommanderRunner {
       const sessionFile = handle.sessionFile ?? undefined;
       secureSessionFile(sessionFile);
 
-      // Persist final commander session usage/status.
+      // Persist final commander session usage (tokens/turns); status/handoff are written after
+      // the outcome is derived so session.status matches the contract outcome.
       const finalTurns = tracker.turns;
       const tokensIn = tracker.tokensIn;
       const tokensOut = tracker.tokensOut;
-      const sessionStatus = finishSignal?.status === "completed" ? "completed" : budgetExceeded ? "budget_exhausted" : signalAborted ? "aborted" : finishSignal ? finishSignal.status : "completed";
       try {
         db.updateSessionUsage(commandSessionId, {
           turns: finalTurns,
           tokensIn,
           tokensOut,
-          status: sessionStatus,
-          handoffJson: JSON.stringify({
-            outcome: finishSignal?.status ?? (budgetExceeded ? "budget_exhausted" : signalAborted ? "aborted" : "completed"),
-            turns: finalTurns,
-          }),
+          status: "active",
         });
         if (sessionFile) {
           try {
@@ -507,50 +676,134 @@ export class CommanderRunnerImpl implements CommanderRunner {
         /* best effort */
       }
 
+      // Flags total / platform completion signals (authoritative where available).
+      let flagsTotal: number | null = typeof ctx.challenge.flagsTotal === "number" && ctx.challenge.flagsTotal > 0 ? ctx.challenge.flagsTotal : null;
+      let platformCompleted = ctx.challenge.isCompleted === true;
+      try {
+        const chRow = db.getChallenge(ctx.runId, ctx.challenge.uniqueCode);
+        if (chRow) {
+          if (flagsTotal === null && typeof chRow.flags_total === "number" && chRow.flags_total > 0) flagsTotal = chRow.flags_total;
+          if (chRow.status === "COMPLETED" && (flagsTotal === null || flagsAccepted >= flagsTotal || chRow.flags_correct === null)) {
+            // A local COMPLETED row written by the scheduler means a prior run reported completion;
+            // when flags_total is known and not satisfied, treat it as stale partial state instead.
+            if (flagsTotal !== null && flagsAccepted < flagsTotal) {
+              /* stale partial completion: do not trust */
+            } else {
+              platformCompleted = true;
+            }
+          }
+        }
+      } catch {
+        /* best effort */
+      }
+      const remainingFlags = flagsTotal !== null ? Math.max(0, flagsTotal - flagsAccepted) : null;
+      const allFlagsDone = platformCompleted || (flagsTotal !== null && flagsAccepted >= flagsTotal);
+
+      const lastTextSummary = (): string => {
+        try {
+          return truncateText(services.redactor.redactString(session.getLastAssistantText() ?? "").trim(), MAX_SUMMARY_BYTES);
+        } catch {
+          return "";
+        }
+      };
+
       // --- Determine outcome. ---
       let outcome: CommanderOutcome;
-      if (finishSignal) {
-        const status = finishSignal.status;
+      if (authError) {
         outcome = {
-          status,
+          status: "failed",
           flagsAccepted,
           flagsSubmitted,
-          summary: finishSignal.summary || `commander finished: ${status}`,
+          summary: "authentication error",
           evidenceIds,
-          ...(status === "failed" && finishSignal.error ? { error: finishSignal.error } : {}),
+          error: "AuthError",
         };
+      } else if (finishSignal) {
+        const status = finishSignal.status;
+        // Defensive downgrade: "completed" is only accepted when all flags are accounted for
+        // (or the total is unknown / platform marked completion). Partial answers must stay
+        // retryable by the scheduler instead of closing the challenge as completed.
+        const downgrade = status === "completed" && !allFlagsDone && flagsTotal !== null;
+        if (downgrade) {
+          outcome = {
+            status: "partial",
+            flagsAccepted,
+            flagsSubmitted,
+            summary: finishSignal.summary || `accepted ${flagsAccepted}/${flagsTotal} flag(s); remaining=${remainingFlags}`,
+            evidenceIds,
+            error: "INCOMPLETE_FLAGS",
+          };
+        } else {
+          outcome = {
+            status,
+            flagsAccepted,
+            flagsSubmitted,
+            summary: finishSignal.summary || `commander finished: ${status}`,
+            evidenceIds,
+            ...(status === "failed" && finishSignal.error ? { error: finishSignal.error } : {}),
+            ...(status === "partial" ? { error: "INCOMPLETE_FLAGS" } : {}),
+          };
+        }
       } else if (budgetExceeded || deterministicAbort) {
         const status: CommanderOutcome["status"] = signalAborted && !budgetExceeded ? "aborted" : "budget_exhausted";
-        let summary = "";
-        try {
-          summary = truncateText(services.redactor.redactString(session.getLastAssistantText() ?? "").trim(), MAX_SUMMARY_BYTES);
-        } catch {
-          summary = "";
-        }
         outcome = {
           status,
           flagsAccepted,
           flagsSubmitted,
-          summary: summary || `commander stopped: ${status}`,
+          summary: lastTextSummary() || `commander stopped: ${status}`,
           evidenceIds,
           ...(signalAborted ? { error: "aborted" } : {}),
         };
-      } else if (flagsAccepted > 0) {
-        const total = ctx.challenge.flagsTotal;
-        const allDone = typeof total === "number" && total > 0 && flagsAccepted >= total;
-        let summary = "";
-        try {
-          summary = truncateText(services.redactor.redactString(session.getLastAssistantText() ?? "").trim(), MAX_SUMMARY_BYTES);
-        } catch {
-          summary = "";
+      } else if (modelFailure) {
+        if (allFlagsDone || (flagsTotal === null && flagsAccepted > 0 && platformCompleted)) {
+          outcome = {
+            status: "completed",
+            flagsAccepted,
+            flagsSubmitted,
+            summary: modelFailure.summary,
+            evidenceIds,
+          };
+        } else if (flagsAccepted > 0) {
+          // Partial progress is preserved for later retries instead of being marked failed.
+          outcome = {
+            status: "partial",
+            flagsAccepted,
+            flagsSubmitted,
+            summary: `${modelFailure.summary}; accepted ${flagsAccepted}/${flagsTotal ?? "?"} flag(s)`,
+            evidenceIds,
+            error: modelFailure.error,
+          };
+        } else {
+          outcome = {
+            status: "failed",
+            flagsAccepted,
+            flagsSubmitted,
+            summary: modelFailure.summary,
+            evidenceIds,
+            error: modelFailure.error,
+          };
         }
-        outcome = {
-          status: "completed",
-          flagsAccepted,
-          flagsSubmitted,
-          summary: summary || `accepted ${flagsAccepted} flag(s)`,
-          evidenceIds,
-        };
+      } else if (flagsAccepted > 0) {
+        if (allFlagsDone || flagsTotal === null) {
+          outcome = {
+            status: "completed",
+            flagsAccepted,
+            flagsSubmitted,
+            summary: lastTextSummary() || `accepted ${flagsAccepted} flag(s)`,
+            evidenceIds,
+          };
+        } else {
+          // Known total not yet reached: this is partial progress, so the scheduler keeps the
+          // challenge in its retry pool and a later round continues from the remaining flags.
+          outcome = {
+            status: "partial",
+            flagsAccepted,
+            flagsSubmitted,
+            summary: lastTextSummary() || `accepted ${flagsAccepted}/${flagsTotal} flag(s); remaining=${remainingFlags}`,
+            evidenceIds,
+            error: "INCOMPLETE_FLAGS",
+          };
+        }
       } else {
         outcome = {
           status: "failed",
@@ -567,8 +820,47 @@ export class CommanderRunnerImpl implements CommanderRunner {
         ...outcome,
         summary: truncateText(services.redactor.redactString(outcome.summary).slice(0, MAX_SUMMARY_BYTES), MAX_SUMMARY_BYTES),
       };
-      if (authError) {
-        outcome = { ...outcome, status: "failed", error: "AuthError" };
+      // Ensure the final outcome is consistent with flags_total (defense in depth for any path).
+      if (outcome.status === "completed" && flagsTotal !== null && flagsAccepted < flagsTotal && !platformCompleted) {
+        outcome = { ...outcome, status: "partial", error: outcome.error ?? "INCOMPLETE_FLAGS" };
+      }
+      // Persist a compact, secret-free handoff for the next round/session (stable workspace + DB).
+      const handoffSummary = truncateText(services.redactor.redactString(outcome.summary).trim(), MAX_SUMMARY_BYTES);
+      const finishedAtIso = nowIso();
+      let handoffRecord: ReturnType<typeof writeChallengeHandoff>;
+      try {
+        handoffRecord = writeChallengeHandoff(config, challengeId, {
+          outcome: outcome.status,
+          flagsAccepted: outcome.flagsAccepted,
+          flagsSubmitted: outcome.flagsSubmitted,
+          flagsTotal,
+          flagsRemaining: remainingFlags,
+          recoveryAttempts,
+          summary: handoffSummary,
+          evidenceCount: evidenceIds.length,
+          finishedAt: finishedAtIso,
+        });
+      } catch {
+        handoffRecord = undefined;
+      }
+      try {
+        db.updateSessionUsage(commandSessionId, {
+          status: outcome.status === "partial" ? "partial" : outcome.status === "completed" ? "completed" : outcome.status === "failed" ? "failed" : outcome.status === "aborted" ? "aborted" : "budget_exhausted",
+          handoffJson: JSON.stringify({
+            outcome: outcome.status,
+            flagsAccepted: outcome.flagsAccepted,
+            flagsSubmitted: outcome.flagsSubmitted,
+            flagsTotal,
+            flagsRemaining: remainingFlags,
+            recoveryAttempts,
+            summary: handoffSummary,
+            evidenceCount: evidenceIds.length,
+            finishedAt: finishedAtIso,
+            ...(handoffRecord ? { round: handoffRecord.round } : {}),
+          }),
+        });
+      } catch {
+        /* session row may be absent if creation was skipped in tests */
       }
       logger.info("challenge outcome", { status: outcome.status, flagsAccepted: outcome.flagsAccepted, flagsSubmitted: outcome.flagsSubmitted, evidenceCount: outcome.evidenceIds.length });
       active.finished = true;

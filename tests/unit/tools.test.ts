@@ -659,7 +659,10 @@ describe("arona_submit_flag / arona_task_status / arona_task_finish / delegate",
   it("task_finish invokes onFinish and rejects non-commander or bad status", async () => {
     env = makeEnv();
     let finished: unknown;
-    const deps = makeDeps(env, "commander", { onFinish: (x) => (finished = x) });
+    // All expected flags accepted (flags_total unknown -> conservative accept): the basic
+    // hook/validation path. Multi-flag validation is covered in the dedicated tests below.
+    const challenge = makeChallengeContext(env, { flagsTotal: null });
+    const deps = makeDeps(env, "commander", { challenge, onFinish: (x) => (finished = x), getStatus: () => ({ status: "active", flagsAccepted: 1, flagsSubmitted: 1, turns: 1, remainingMs: 1000 }) });
     const finish = buildTools(deps).find((t) => t.name === "arona_task_finish")!;
     const r = await callTool(finish, { status: "completed", summary: `done ${TEST_PROMPT_TOKEN}` }, "tc-fin");
     expect(r.details.ok).toBe(true);
@@ -672,6 +675,102 @@ describe("arona_submit_flag / arona_task_status / arona_task_finish / delegate",
 
     const specFinish = buildTools(makeDeps(env, "specialist", { onFinish: () => {} })).find((t) => t.name === "arona_task_finish");
     expect(specFinish).toBeUndefined();
+  });
+
+  it("task_finish rejects completed while flags remain (INCOMPLETE_FLAGS) and allows partial/budget_exhausted", async () => {
+    env = makeEnv();
+    const challenge = makeChallengeContext(env, { flagsTotal: 4 });
+    let acceptedCalls = 0;
+    let finished: unknown;
+    const deps = makeDeps(env, "commander", {
+      challenge,
+      onFinish: (x) => {
+        acceptedCalls += 1;
+        finished = x;
+      },
+      getStatus: () => ({ status: "active", flagsAccepted: 2, flagsSubmitted: 2, turns: 5, remainingMs: 10_000, flagsTotal: 4 }),
+    });
+    const finish = buildTools(deps).find((t) => t.name === "arona_task_finish")!;
+
+    // 2 of 4 accepted: completed must be refused and must NOT stop the loop.
+    const rejected = await callTool(finish, { status: "completed", summary: "done early" }, "tc-fin-early");
+    expect(rejected.details.ok).toBe(false);
+    expect(rejected.isError).toBe(true);
+    expect(rejected.details.error).toBe("INCOMPLETE_FLAGS");
+    expect(acceptedCalls).toBe(0);
+    const rdata = rejected.details.data as Record<string, unknown>;
+    expect(rdata["flags_accepted"]).toBe(2);
+    expect(rdata["flags_total"]).toBe(4);
+    expect(rdata["flags_remaining"]).toBe(2);
+    expect(rdata["finished"]).toBe(false);
+    expect(rejected.details.summary).toMatch(/2 of 4 flag/i);
+
+    // Explicit partial handoff is always accepted (and reported with progress).
+    const partial = await callTool(finish, { status: "partial", summary: "two flags left; see plan.md" }, "tc-fin-partial");
+    expect(partial.details.ok).toBe(true);
+    expect(acceptedCalls).toBe(1);
+    expect(finished).toEqual({ status: "partial", summary: "two flags left; see plan.md" });
+    expect((partial.details.data as Record<string, unknown>)["flags_remaining"]).toBe(2);
+
+    // budget_exhausted / failed always allowed with progress fields.
+    const exhausted = await callTool(finish, { status: "budget_exhausted", summary: "time up" }, "tc-fin-be");
+    expect(exhausted.details.ok).toBe(true);
+    expect(acceptedCalls).toBe(2);
+  });
+
+  it("task_finish accepts completed when all flags accepted or total unknown", async () => {
+    env = makeEnv();
+    const challenge = makeChallengeContext(env, { flagsTotal: 2 });
+    let finished: unknown;
+    const deps = makeDeps(env, "commander", {
+      challenge,
+      onFinish: (x) => (finished = x),
+      getStatus: () => ({ status: "active", flagsAccepted: 2, flagsSubmitted: 2, turns: 5, remainingMs: 10_000, flagsTotal: 2 }),
+    });
+    const finish = buildTools(deps).find((t) => t.name === "arona_task_finish")!;
+    const ok = await callTool(finish, { status: "completed", summary: "both confirmed" }, "tc-fin-all");
+    expect(ok.details.ok).toBe(true);
+    expect(finished).toEqual({ status: "completed", summary: "both confirmed" });
+    expect((ok.details.data as Record<string, unknown>)["flags_remaining"]).toBe(0);
+
+    // Unknown total: conservative accept (no way to prove incompleteness).
+    const unknownDeps = makeDeps(env, "commander", {
+      challenge: makeChallengeContext(env, { flagsTotal: null }),
+      onFinish: () => {},
+      getStatus: () => ({ status: "active", flagsAccepted: 1, flagsSubmitted: 1, turns: 1, remainingMs: 1000 }),
+    });
+    const unknownFinish = buildTools(unknownDeps).find((t) => t.name === "arona_task_finish")!;
+    const r = await callTool(unknownFinish, { status: "completed", summary: "done" }, "tc-fin-unk");
+    expect(r.details.ok).toBe(true);
+  });
+
+  it("task_status reports flags_remaining and does not claim completion for partial flags", async () => {
+    env = makeEnv();
+    const challenge = makeChallengeContext(env, { flagsTotal: 4, flagsCorrect: 2 });
+    // Simulate a stale local COMPLETED row with only 2/4 flags accepted (the old misreport case).
+    env.db.updateChallengeStatus(env.services.runId, challenge.challenge.uniqueCode, "COMPLETED");
+    const deps = makeDeps(env, "commander", {
+      challenge,
+      getStatus: () => ({ status: "active", flagsAccepted: 2, flagsSubmitted: 2, turns: 3, remainingMs: 50_000, flagsTotal: 4 }),
+    });
+    const status = await callTool(buildTools(deps).find((t) => t.name === "arona_task_status")!, {}, "tc-st-partial");
+    const data = status.details.data as Record<string, any>;
+    expect(data.flags_remaining).toBe(2);
+    expect(data.flags_total).toBe(4);
+    expect(data.flags_accepted_total).toBe(2);
+    expect(data.challenge.is_completed).toBe(false);
+    expect(data.challenge.flags_remaining).toBe(2);
+    expect(status.details.summary).toContain("flags=2/4 remaining=2 completed=false");
+
+    // Once all flags are accepted, is_completed becomes true.
+    const fullDeps = makeDeps(env, "commander", {
+      challenge: makeChallengeContext(env, { flagsTotal: 4, flagsCorrect: 4 }),
+      getStatus: () => ({ status: "active", flagsAccepted: 4, flagsSubmitted: 4, turns: 3, remainingMs: 50_000, flagsTotal: 4 }),
+    });
+    const full = await callTool(buildTools(fullDeps).find((t) => t.name === "arona_task_status")!, {}, "tc-st-full");
+    const fullData = full.details.data as Record<string, any>;
+    expect(fullData.flags_remaining).toBe(0);
+    expect(fullData.challenge.is_completed).toBe(true);
   });
 
   it("delegate enqueues and delegate_wait waits with clamped timeout; specialist lacks both", async () => {

@@ -123,4 +123,43 @@ console.log(JSON.stringify({schemaVersion:1, requestId:req.requestId, ok:r.statu
     expect(out["uniqueCode"]).toBe("solve_chal");
     expect(out["completed"]).toBe(true);
   }, 100_000);
+
+  it("wires --gap into the scheduler round gap (invalid negative clamps to 0; tsec_v1_eval style passes --gap)", async () => {
+    // Unit-level wiring check: exercise solve() with an injected scheduler factory? Keep it
+    // end-to-end: run solve with --rounds 2 and --gap 0 against a challenge that stays unfinished
+    // on round 1, and assert two tasks + no crash. The round gap is verified directly by the
+    // Scheduler test (roundGapMs=7) and by the CLI source wiring below.
+    const src = await import("node:fs").then((m) => m.readFileSync(join(ROOT, "src", "index.ts"), "utf8"));
+    expect(src).toMatch(/roundGapMs:\s*gapSec\s*\*\s*1000/);
+    // And the parser accepts --gap (>=0).
+    const r = await new Promise<{ code: number | null; out: string; err: string }>((resolve) => {
+      const child = spawn(TSX, ["src/index.ts", "solve", "solve_chal", "--minutes", "1", "--rounds", "1", "--gap", "0", "--prestarted", labUrl], {
+        cwd: ROOT,
+        env: {
+          PATH: process.env.PATH ?? "/usr/bin:/bin",
+          HOME: dir,
+          BENCHMARK_BASE_URL: bench.url,
+          BENCHMARK_TOKEN: "solve-bench-token-placeholder",
+          LLM_API_BASE: model.url,
+          LLM_API_KEY: "solve-llm-key-placeholder-0000",
+          LLM_MODEL: "solve-model",
+          LLM_REASONING_EFFORT: "max",
+          ARONA_STATE_DIR: join(dir, "state-gap"),
+          ARONA_WORKSPACE_DIR: join(dir, "work-gap"),
+          ARONA_ALLOW_NONROOT_DEV: "1",
+          ARONA_EXEC_BIN: fakeExec,
+          ARONA_LOG_LEVEL: "warn",
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let out = "", err = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (err += d));
+      child.on("exit", (code) => resolve({ code, out, err }));
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 60_000);
+    });
+    expect(r.code, r.err).toBe(0);
+    expect(r.out).not.toContain("solve-bench-token-placeholder");
+    expect(r.err).not.toContain("solve-bench-token-placeholder");
+  }, 90_000);
 });

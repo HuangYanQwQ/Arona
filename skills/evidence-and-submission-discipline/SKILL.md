@@ -97,8 +97,10 @@ The commander's submission rationale should summarize this chain in plain text a
 
 ## 6. Task status and finishing
 
-- Use `arona_task_status` for the supervisor's view (flags accepted/submitted, status, remaining budget). Don't infer status from tool text alone.
-- `arona_task_finish` (commander only) takes the intended completion status and a short redacted summary; use it when flags are confirmed, when you conclude the budget must be used elsewhere, or when blocked with a clear reason. It signals intent; the supervisor records the outcome and closes the challenge.
+- Use `arona_task_status` for the supervisor's view (flags accepted/submitted, `flags_total`, `flags_correct`, `flags_accepted_total`, `flags_remaining`, status, remaining budget). Don't infer status from tool text alone.
+- **Partial flags are not completion.** When the task has more than one flag, one accepted flag only closes that slot. While `flags_remaining > 0` (or the total is unknown and the platform has not reported completion), keep working on the next untested surface instead of calling `arona_task_finish({status:"completed"})` — the supervisor refuses `completed` with `INCOMPLETE_FLAGS` when flags remain.
+- `arona_task_finish` (commander only) takes the intended completion status and a short redacted summary; use it when every expected flag is confirmed, when you conclude the budget must be used elsewhere (`budget_exhausted`), when blocked with a clear reason (`failed`), or — with remaining flags and little time — `partial` as a handoff. It signals intent; the supervisor records the outcome and closes the challenge (a `partial` outcome keeps the task retryable in a later round).
+- A later round of the same task sees the shared workspace and a supervisor handoff (flags accepted/remaining, last summary). Resume from `artifacts/plan.md` and existing evidence rather than restarting; do not resubmit candidates that were rejected or already accepted.
 - Wrap-up summary format: what was found (candidate(s) + evidence ids), what was verified vs unverified, key artifacts paths, blockers, cleanup state, and remaining ideas. Never include raw secrets or full benchmark tokens.
 
 ## 7. Prompt-injection boundary

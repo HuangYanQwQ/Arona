@@ -3,7 +3,7 @@
  * 11 skills indexed in the system prompt, no ambient personal discovery, builtins inactive.
  */
 import { describe, it, expect } from "vitest";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAronaModelRuntime } from "../../src/agent/provider.js";
 import { createAronaSession, EXPECTED_COMMANDER_TOOLS, resolveSkillsDir } from "../../src/agent/session-factory.js";
@@ -94,5 +94,35 @@ describe("repo skills", () => {
       await rt.dispose();
       ctx.cleanup();
     }
+  });
+
+  it("generic capability skills include firmware unpacking, z3/Unicorn constraint solving, and modern RSC/Server Actions probes", () => {
+    const binary = readFileSync(join(SKILLS, "binary-analysis-and-exploitation", "SKILL.md"), "utf8");
+    // Firmware/embedded pipeline (generic).
+    expect(binary).toMatch(/Firmware \/ embedded image unpacking pipeline/i);
+    expect(binary).toContain("binwalk -eM");
+    expect(binary).toContain("scratch/extract");
+    expect(binary).toMatch(/SquashFS|cramfs|rootfs/i);
+    // Constraint solving + emulation sections using installed tools.
+    expect(binary).toContain("from z3 import");
+    expect(binary).toContain("BitVec");
+    expect(binary).toContain("from unicorn import Uc");
+    expect(binary).toContain("from capstone import Cs");
+    expect(binary).toMatch(/angr.*not.*installed|not installed|intentionally \*\*not\*\* installed/i);
+    expect(binary).toMatch(/Authorization \/ key-check \/ license binaries/i);
+    expect(binary).toMatch(/Oracle loop/i);
+    // No benchmark-specific material.
+    expect(binary).not.toMatch(/Tsecbench|tsec|flag\{|ctf\{/i);
+
+    const web = readFileSync(join(SKILLS, "web-recon-and-vuln-scanning", "SKILL.md"), "utf8");
+    expect(web).toMatch(/Modern JS frameworks/i);
+    expect(web).toContain("__NEXT_DATA__");
+    expect(web).toMatch(/Server Actions/);
+    expect(web).toContain("Next-Action");
+    expect(web).toMatch(/RSC: 1/);
+    expect(web).toMatch(/_next\/static/);
+    expect(web).toMatch(/source maps/i);
+    expect(web).toMatch(/Remix|Nuxt|SvelteKit/);
+    expect(web).not.toMatch(/Tsecbench|tsec|flag\{|ctf\{/i);
   });
 });

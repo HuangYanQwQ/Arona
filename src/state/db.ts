@@ -328,13 +328,28 @@ export class AronaDb {
   }
 
   // ---------- challenges ----------
+  /**
+   * Insert or refresh a challenge row from a platform list observation.
+   * `flags_correct` is monotonic: a stale snapshot (e.g. the initial list reused by a later
+   * retry round, or a list refresh racing a submission-gate update) never lowers the accepted
+   * baseline below a value already observed. `flags_total` prefers a known positive value.
+   */
   upsertChallenge(runId: string, uniqueCode: string, raw: object, flagsTotal: number | null, flagsCorrect: number | null): void {
     this.db
       .prepare(
         `INSERT INTO challenges (run_id, unique_code, raw_json, status, flags_total, flags_correct, created_at)
          VALUES (?, ?, ?, 'DISCOVERED', ?, ?, ?)
          ON CONFLICT(run_id, unique_code) DO UPDATE SET raw_json = excluded.raw_json,
-           flags_total = excluded.flags_total, flags_correct = excluded.flags_correct`,
+           flags_total = CASE
+             WHEN excluded.flags_total IS NULL THEN challenges.flags_total
+             WHEN challenges.flags_total IS NULL THEN excluded.flags_total
+             WHEN excluded.flags_total > challenges.flags_total THEN excluded.flags_total
+             ELSE challenges.flags_total END,
+           flags_correct = CASE
+             WHEN excluded.flags_correct IS NULL THEN challenges.flags_correct
+             WHEN challenges.flags_correct IS NULL THEN excluded.flags_correct
+             WHEN excluded.flags_correct > challenges.flags_correct THEN excluded.flags_correct
+             ELSE challenges.flags_correct END`,
       )
       .run(runId, uniqueCode, JSON.stringify(raw), flagsTotal, flagsCorrect, nowIso());
   }

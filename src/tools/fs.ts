@@ -51,6 +51,17 @@ function isInside(base: string, candidate: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
 }
 
+/**
+ * True when the real path lies inside the reserved supervisor directory name under the
+ * workspace root. Symlinks or alternate spellings that resolve there are rejected the same as
+ * direct paths (defense in depth; handoffs live outside the workspace in stateDir).
+ */
+function relTouchesReserved(rootReal: string, targetReal: string): boolean {
+  const rel = relative(rootReal, targetReal);
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return false;
+  return rel.split(sep).some((s) => s === ".arona-supervisor");
+}
+
 function realpathOrUndefined(p: string): string | undefined {
   try {
     return realpathSync(p);
@@ -102,6 +113,12 @@ export function resolveWorkspacePath(workspaceRoot: string, input: string, opts:
   }
   const cleanSegments = rawSegments.filter((s) => s !== ".");
   if (cleanSegments.length === 0) throw new PathEscapeError("path is empty");
+  // Reserved supervisor path name: rejected as defense in depth so model file tools can never
+  // touch it. Cross-round handoffs now live in root-only ARONA_STATE_DIR/handoffs/ (outside the
+  // workspace), not here.
+  if (cleanSegments.some((s) => s === ".arona-supervisor")) {
+    throw new PathEscapeError("path uses a reserved supervisor directory");
+  }
 
   // Explicitly reject state-ish directory names at the workspace level.
   const rootReal = realpathOrUndefined(workspaceRoot);
@@ -114,6 +131,7 @@ export function resolveWorkspacePath(workspaceRoot: string, input: string, opts:
   const existingReal = realpathOrUndefined(abs);
   if (existingReal) {
     if (!isInside(rootReal, existingReal)) throw new PathEscapeError("path resolves outside workspace (symlink escape)");
+    if (relTouchesReserved(rootReal, existingReal)) throw new PathEscapeError("path resolves into a reserved supervisor directory");
     return { rel: relative(rootReal, existingReal).split(sep).join("/"), real: existingReal, root: rootReal };
   }
   if (opts.mustExist) throw new PathEscapeError("file does not exist");
@@ -136,6 +154,7 @@ export function resolveWorkspacePath(workspaceRoot: string, input: string, opts:
       if (!isInside(rootReal, ancReal)) throw new PathEscapeError("path resolves outside workspace (symlink escape)");
       const targetReal = tail.length > 0 ? join(ancReal, ...tail) : ancReal;
       if (!isInside(rootReal, targetReal)) throw new PathEscapeError("path escapes workspace");
+      if (relTouchesReserved(rootReal, targetReal)) throw new PathEscapeError("path resolves into a reserved supervisor directory");
       const relTarget = relative(rootReal, targetReal).split(sep).join("/");
       return { rel: relTarget, real: targetReal, root: rootReal };
     }

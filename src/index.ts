@@ -217,6 +217,11 @@ function effectiveEnvStatuses(env: Env): EnvStatus[] {
  * Designed for local TSecBench v1 evaluation where a Python SDK wrapper starts the container.
  * Usage: arona solve <unique_code> [--minutes N] [--rounds N] [--gap S]
  */
+/** Parse a non-negative integer flag value; invalid input falls back to the default. */
+export function parseNonNegativeInt(raw: string, fallback: number): number {
+  return /^\d+$/.test(raw.trim()) ? Number.parseInt(raw.trim(), 10) : fallback;
+}
+
 export async function solve(env: Env, argv: string[], io: CliIo = DEFAULT_IO): Promise<number> {
   const redactor = defaultRedactor;
   let code: string | undefined;
@@ -226,9 +231,9 @@ export async function solve(env: Env, argv: string[], io: CliIo = DEFAULT_IO): P
   let prestarted: string[] | undefined;
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!;
-    if (a === "--minutes" && argv[i + 1]) { minutes = Math.max(1, Number.parseInt(argv[++i]!, 10) || minutes); }
-    else if (a === "--rounds" && argv[i + 1]) { rounds = Math.max(1, Number.parseInt(argv[++i]!, 10) || rounds); }
-    else if (a === "--gap" && argv[i + 1]) { gapSec = Math.max(0, Number.parseInt(argv[++i]!, 10) || gapSec); }
+    if (a === "--minutes" && argv[i + 1]) { minutes = Math.max(1, parseNonNegativeInt(argv[++i]!, minutes) || minutes); }
+    else if (a === "--rounds" && argv[i + 1]) { rounds = Math.max(1, parseNonNegativeInt(argv[++i]!, rounds) || rounds); }
+    else if (a === "--gap" && argv[i + 1]) { gapSec = parseNonNegativeInt(argv[++i]!, gapSec); }
     else if (a === "--prestarted" && argv[i + 1]) { prestarted = argv[++i]!.split(",").map((x) => x.trim()).filter(Boolean); }
     else if (!a.startsWith("--") && !code) { code = a; }
   }
@@ -274,7 +279,14 @@ export async function solve(env: Env, argv: string[], io: CliIo = DEFAULT_IO): P
     const commander = agentMod.createCommanderRunner({ services, config, logger: logger.child({ runId }) });
     scheduler = new Scheduler(
       { config: { ...config, runtime: { ...config.runtime, runTimeoutSeconds: runSeconds } }, db, logger: logger.child({ runId }), benchmark, commander, runId },
-      { onlyUniqueCode: code, retryUnfinished: true, maxRoundsPerChallenge: rounds, taskMaxSeconds: Math.max(60, Math.floor(runSeconds * 0.9)), ...(prestarted ? { prestartedAddresses: prestarted } : {}) },
+      {
+        onlyUniqueCode: code,
+        retryUnfinished: true,
+        maxRoundsPerChallenge: rounds,
+        taskMaxSeconds: Math.max(60, Math.floor(runSeconds * 0.9)),
+        roundGapMs: gapSec * 1000,
+        ...(prestarted ? { prestartedAddresses: prestarted } : {}),
+      },
     );
     const controller = new AbortController();
     let userAborted = false;

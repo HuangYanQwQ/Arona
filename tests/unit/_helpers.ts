@@ -96,16 +96,19 @@ export function makeEnv(overrides: Env = {}, configOverrides: { perTaskStorageMb
   };
 }
 
-export function makeChallengeContext(env: TestEnv, opts: { challengeId?: string; uniqueCode?: string; deadlineMs?: number } = {}): ChallengeContext {
+export function makeChallengeContext(
+  env: TestEnv,
+  opts: { challengeId?: string; uniqueCode?: string; deadlineMs?: number; flagsTotal?: number | null; flagsCorrect?: number | null } = {},
+): ChallengeContext {
   const challengeId = opts.challengeId ?? randomId("ch-");
-  const root = join(env.workspaceDir, env.services.runId, challengeId);
+  const root = join(env.workspaceDir, "challenges", challengeId);
   const workspace: WorkspaceLayout = {
     root,
     scratch: join(root, "scratch"),
     artifacts: join(root, "artifacts"),
     home: join(root, "home"),
     tmp: join(root, "tmp"),
-    logs: join(env.stateDir, "logs", env.services.runId, challengeId),
+    logs: join(env.stateDir, "logs", "challenges", challengeId),
   };
   for (const d of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp, workspace.logs]) {
     mkdirSync(d, { recursive: true, mode: 0o700 });
@@ -116,8 +119,8 @@ export function makeChallengeContext(env: TestEnv, opts: { challengeId?: string;
     descriptionText: "A local unit-test challenge description.",
     rawPublic: { unique_code: opts.uniqueCode ?? `unique-${challengeId}`, name: "Unit Test Challenge" },
     isCompleted: false,
-    flagsTotal: 1,
-    flagsCorrect: 0,
+    flagsTotal: opts.flagsTotal === undefined ? 1 : opts.flagsTotal,
+    flagsCorrect: opts.flagsCorrect === undefined ? 0 : opts.flagsCorrect,
     containerStatus: "running",
     addresses: ["http://127.0.0.1:1"],
   };

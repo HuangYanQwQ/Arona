@@ -18,6 +18,8 @@ import { boundJson } from "../benchmark/normalize.js";
 import type { Redactor } from "../state/redact.js";
 
 const DEFAULT_MAX_SUBMISSIONS = 16;
+/** Multi-flag tasks scale the default submission budget: max(configured, flagsTotal * 4). */
+const MIN_ATTEMPTS_PER_FLAG = 4;
 const MIN_CANDIDATE_BYTES = 4;
 const MAX_CANDIDATE_BYTES = 4096;
 const MAX_RATIONALE_LEN = 1024;
@@ -182,8 +184,42 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
   void deps.evidence;
   const verifierRequired = deps.verifierRequired === true;
   const rawMax = deps.maxSubmissionsPerTask;
-  const maxSubmissions =
-    typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 1 ? Math.floor(rawMax) : DEFAULT_MAX_SUBMISSIONS;
+  const explicitMax = typeof rawMax === "number" && Number.isFinite(rawMax) && rawMax >= 1 ? Math.floor(rawMax) : undefined;
+  const configuredMax = explicitMax ?? DEFAULT_MAX_SUBMISSIONS;
+
+  /** Read the challenge's flag total (from DB row or live challenge metadata) to scale attempts. */
+  function flagsTotalFor(uniqueCode: string): number | null {
+    try {
+      const row = db.getChallenge(runId, uniqueCode);
+      if (row && typeof row.flags_total === "number" && row.flags_total > 0) return row.flags_total;
+    } catch {
+      /* best effort */
+    }
+    return null;
+  }
+
+  /**
+   * Effective per-challenge submission limit. An explicitly configured max is a hard cap;
+   * otherwise the default (16) scales up for multi-flag tasks as max(16, flags_total * 4), so
+   * multi-flag exploration across retry rounds is not starved by a 1-flag-sized budget.
+   */
+  function maxSubmissionsFor(uniqueCode: string): number {
+    if (explicitMax !== undefined) return explicitMax;
+    const total = flagsTotalFor(uniqueCode);
+    if (total === null) return configuredMax;
+    return Math.max(configuredMax, total * MIN_ATTEMPTS_PER_FLAG);
+  }
+
+  function remainingAttemptsFor(challengeId: string, uniqueCode?: string): { remaining: number; limit: number } {
+    const limit = uniqueCode ? maxSubmissionsFor(uniqueCode) : configuredMax;
+    let prior = 0;
+    try {
+      prior = db.listSubmissions(challengeId).filter(isPriorSubmission).length;
+    } catch {
+      prior = 0;
+    }
+    return { remaining: Math.max(0, limit - prior), limit };
+  }
 
   /** Best-effort: keep the challenge row's flags_correct in sync with a fresh list observation. */
   function syncChallengeFlags(uniqueCode: string, flagsCorrect: number | null): void {
@@ -314,6 +350,7 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
       let duplicateRow: SubmissionRow | undefined;
       let limitHit = false;
       let limitCount = 0;
+      const maxSubmissions = maxSubmissionsFor(uniqueCode);
       db.transaction(() => {
         const existing = db.getSubmissionByHash(challengeId, hash);
         if (existing) {
@@ -366,7 +403,11 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
       }
       if (limitHit || !claimedRow) {
         logger.warn("submission limit reached", { challengeId, candidateHash: hash, limit: maxSubmissions, count: limitCount });
-        return makeGateReceipt(challengeId, hash, evidenceIds, `submission limit reached for task (${maxSubmissions} attempts)`);
+        return {
+          ...makeGateReceipt(challengeId, hash, evidenceIds, `submission limit reached for task (${maxSubmissions} attempts)`),
+          attemptsRemaining: 0,
+          attemptsLimit: maxSubmissions,
+        };
       }
 
       const row = claimedRow as SubmissionRow;
@@ -470,7 +511,10 @@ export function createSubmissionGate(deps: SubmissionGateDeps): SubmissionGate {
         inferredResult: inferred,
         evidenceCount: evidenceIds.length,
       });
-      return { receipt, message };
+      return { receipt, message, attemptsRemaining: remainingAttemptsFor(challengeId, uniqueCode).remaining, attemptsLimit: maxSubmissions };
+    },
+    remainingAttempts(challengeId: string, uniqueCode?: string) {
+      return remainingAttemptsFor(challengeId, uniqueCode);
     },
   };
 }

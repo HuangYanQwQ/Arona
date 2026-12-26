@@ -190,3 +190,48 @@
 3. **多 Flag 持久化与续做**：跨轮重试时 `runId` 每次 `solve` 新建，workspace/证据/已接受的 flag 位置没有结构化承接到下一轮提示；`arona_task_finish` 无“已得 X/N、还有哪些路径未试”的强制检查；commander 提示词对多 flag 枚举指引不足。
 4. **预算与编排**：host 编排器按固定 14m 起步，未针对“接近完成 / 有部分 flag”的题加权；`--gap` 参数解析后未使用（`src/index.ts:231`），scheduler 固定 5s 轮间等待；`budgets.ts` 的 `maxTurns` 估算在长任务中可能偏紧。
 5. **能力补齐（通用）**：`f2-05` 类嵌入式二进制/许可证校验任务缺通用 RE 技能路径（z3 已装，`skills/binary-analysis-and-exploitation` 可补充符号执行/约束求解方法论）；`c-03` 类 Next.js 15.5.6 / React 19 canary 目标需通用 RSC/Server Actions 方法论文档。
+
+> 以上 5 项已在 v1.1 改进轮处理，见本文件 §10（2026-12-27）与 `docs/IMPROVEMENT_PLAN.md`。
+
+## 10. v1.1 改进轮（2026-12-27，87% → 接近满分）
+
+> 依据 `docs/HANDOVER_TSECBENCH_V1.md`（run 78446）与 `docs/IMPROVEMENT_PLAN.md`。
+> 本节所有证据均来自本地实际执行的命令；真实平台复测仍 **BLOCKED**（`BENCHMARK_BASE_URL`/`BENCHMARK_TOKEN` 未注入）。
+> 评估细节与逐项验收对账见 `docs/IMPROVEMENT_PLAN.md`「实施记录与当前证据」。
+
+### 10.1 变更摘要（按 P0 → P2）
+
+| ID | 改进 | 关键改动 | 状态 |
+|---|---|---|---|
+| P0-1 | 模型层瞬时错误恢复（c-03） | `src/agent/model-errors.ts`（错误分类）；`commander.ts` 识别 `stopReason:"error"`/抛错 → 同会话 `MODEL_RECOVERY_PROMPT` 续跑 + 有界指数退避；`MODEL_ERROR_UNRECOVERED`/`MODEL_ERROR_UNRECOVERABLE`；已接受 flag/证据保留；`ARONA_MODEL_RECOVERY_*` 配置 | DONE (LOCAL_MOCK_PASS) |
+| P0-2 | 多 flag 判定与续做（b-01/b-02/b-03） | `CommanderOutcome.status` + `partial`；`SchedulerState` + `PARTIAL`；scheduler/runner 双重降级；`arona_task_finish` 校验 completed vs `flags_total`（`INCOMPLETE_FLAGS`）并接受 `partial`；`arona_task_status` 输出 `flags_remaining` 并修正 `is_completed`；`buildTaskPrompt` 注入 flags 进度 + `PREVIOUS_HANDOFF` + 续做指引；稳定 per-challenge 工作区与 root-only `stateDir/handoffs/<challengeId>/handoff.json`（`src/state/layout.ts`）；prompt/skills 多 flag 纪律 | DONE (LOCAL_MOCK_PASS) |
+| P0-2c | 提交限额缩放 | 默认 `max(16, flags_total*4)`（显式配置仍为硬上限）；回执/`remainingAttempts()` 暴露 `attempts_remaining`/`attempts_limit` | DONE (LOCAL_MOCK_PASS) |
+| P1-1 | 预算/编排 | `solve --gap` → `SchedulerOptions.roundGapMs`；`computeSessionLimits` 共享公式（1800s→233 turns）；`scripts/v1_orch_schedule.py`（partial 加权/优先级、stall 降权、writeoff、history）+ `v1_eval_orchestrator.py` 多 pass、历史合并、新参数 | DONE (LOCAL_MOCK_PASS) |
+| P1-2 | 通用能力 | binary skill：固件解包流水线 + z3/Unicorn/Capstone 约束求解/仿真/oracle 流程；web skill：现代 JS/RSC/Server Actions 探测清单；delegate 默认 480s/60 turns/1M tokens 且 `ARONA_DELEGATE_*` 可配 | DONE (LOCAL_MOCK_PASS) |
+| P2-1 | 长题 compaction 评估 | `ARONA_PI_COMPACTION_ENABLED`（默认 0）等开关；评估结论：默认关闭（确定性/交接为主），长任务可按需开启 | DONE (LOCAL_MOCK_PASS) |
+
+### 10.2 实际命令与结果（宿主，2026-12-27）
+
+| 检查 | 命令 | 实际结果 | 证据等级 |
+|---|---|---|---|
+| 全量本地套件 | `bash scripts/test.sh` | `tsc-typecheck PASS`；`vitest PASS`（32 files / 276 tests）；`cargo-test PASS`（27）；`cargo-clippy PASS`；`test: PASS` | LOCAL_MOCK_PASS |
+| 新增定向套件 | `npx vitest run tests/mock/model-recovery.test.ts tests/mock/multi-flag.test.ts tests/scripts/v1_orch_schedule.test.ts tests/scripts/v1_orch_driver.test.ts tests/unit/config-limits.test.ts` | 全部 PASS（7 + 12 + 6 + 3 + 4 tests） | LOCAL_MOCK_PASS |
+| mock-e2e（host） | `npm run build && ARONA_MOCK_EXEC=1 node dist/index.js mock-e2e` | exit 0；`ok:true`（`run.status=completed`，1 accepted，13 tools，reasoning max，无 builtin 泄漏，日志/头脱敏） | LOCAL_MOCK_PASS |
+| Secret 扫描（树+历史） | `bash scripts/secret-scan.sh --include-history` | `PASS (0 findings; matched values are never printed)`；working-tree 84 files + history | LOCAL_MOCK_PASS |
+| 构建 | `bash scripts/build.sh --skip-npm` | `BUILD OK`：tsc dist 34 files；cargo release `dist/bin/arona-exec` 430,600 bytes | LOCAL_MOCK_PASS |
+| 镜像重建 | `bash scripts/docker-build.sh arona:local` | size gate PASS：**2,799,658,612 bytes**（margin 421,566,860）；image id `sha256:12abb4d17310...`（2026-12-27，含审查修复后的最终构建） | DOCKER_BUILD_PASS |
+| 镜像检查 | `bash scripts/image-check.sh arona:local` | **8/8 PASS**：size-gate、history-secret-scan、export-secret-scan（1483 files, 0 findings）、no-env-files、no-source-maps、no-nm-caches、no-dev-toolchain、required-binaries 20/20 | DOCKER_BUILD_PASS |
+| 镜像内通用库 | `docker run --rm arona:local python3 -B -c "import z3, unicorn, capstone; ..."` | `z3 4.8.12`、`unicorn 2.0.1`、`capstone 4.0.2`（已在镜像，不增加体积；未装 angr） | DOCKER_BUILD_PASS |
+| 镜像 mock-e2e | `docker run --rm arona:local mock-e2e` | `ok:true`，`exec.mock=false, binary=arona-exec`（真实 Rust executor；evidence 含 lab 输出，验证 root 模式 outputDir 校验通过） | DOCKER_BUILD_PASS |
+
+### 10.3 关键不变量复核
+
+- 既有 249 个测试全部保持通过（新增 27 个后共 276）；`tests/helpers` 与 unit helpers 已跟随稳定布局更新。
+- 通用性：代码/提示词/技能无题号、flag、特定 URL 或 benchmark 专用流程（题号仅出现在 docs 的历史记录中）；`repo-skills.test.ts` 断言 skills 无 benchmark 特定词。
+- 凭据：仍只来自进程环境；新测试用占位符 + 本地 mock；`secret-scan --include-history` 与镜像导出扫描均 0 findings。
+- 安全边界：delegate 深度 1/队列上限/parent deadline/无 submit 不变；handoff 位于 root-only `ARONA_STATE_DIR/handoffs/`（0700/0600，拒绝 symlink），exec 日志目录 root 所有 0750（符合 `arona-exec` outputDir 校验）；`arona_bash` 仍走 `arona-exec` 降 UID；提交仍经 SubmissionGate（证据门控、候选哈希去重、限额）。
+
+### 10.4 尚未验证 / 阻塞
+
+- 真实 Tsecbench v1 端到端复测：**BLOCKED**——当前环境 `BENCHMARK_BASE_URL=MISSING`、`BENCHMARK_TOKEN=MISSING`（`LLM_MODEL=MISSING`；`LLM_API_KEY` 已 revoke）。解法：用户/平台注入临时票据 + VPN profile，按 HANDOVER §3 流程运行 `scripts/v1_eval_orchestrator.py`（仅 v1），评测后清理临时凭据并如实回填分数。
+- GitHub Actions：本地提交并 push 后需确认 4 个 job 全绿（本节在 push 后补充运行号）。

@@ -165,11 +165,23 @@ interface NormalizedChallenge {
 
 ```text
 DISCOVERED → STARTING → ACTIVE → SUBMITTING? → COMPLETED
+                 │          ├→ PARTIAL                 (some flags accepted, total known & unmet; retryable)
                  │          ├→ BUDGET_EXHAUSTED
                  │          └→ FAILED_RETRYABLE / FAILED_TERMINAL
                  └→ CAPACITY_WAIT → STARTING
 任意已启动终态 → CLOSING → CLOSED（close 失败只记录，不覆盖主结果）
 ```
+
+**Completion semantics (v1.1, multi-flag):**
+- `COMPLETED` is written only when the platform reports completion OR the known `flags_total`
+  is satisfied (`flags_accepted >= flags_total`) OR the total is unknown and the commander
+  reported `completed` with progress. A commander outcome of `completed` with a known unmet
+  `flags_total` is downgraded to `partial` by both the runner and the scheduler
+  (`INCOMPLETE_FLAGS`), so it stays in the retry pool (`retryUnfinished`) instead of closing.
+- `CommanderOutcome.status` adds `"partial"` (see `src/contracts.ts`); `SchedulerState` adds
+  `"PARTIAL"`; `TOOL task_finish` accepts `partial` and rejects `completed` while flags remain.
+- `retryUnfinished` re-queues every outcome except `completed` and `capacity`.
+- `roundGapMs` (set from `solve --gap`) bounds the inter-round sleep.
 
 不变量：
 
@@ -207,7 +219,7 @@ interface EvidenceRecord {
 
 - 输入：`{candidate: string, evidenceIds: string[], rationale: string, confirmedByVerifier?: boolean}`。
 - 候选必须是有限长度的非控制字符字符串（建议 4..4096 bytes，trim 仅去首尾空白）；不做 flag 格式猜测/不从题号推导。
-- Gate：至少 1 条同 challenge 的有效证据；candidate hash 未在 ledger；是否已通过 verifier 可配置为软要求（默认建议需要，若为抢时或任务元数据允许可由 commander 证据直接提交并留下 rationale）；提交次数不超过每任务上限（默认 16，可配置）。
+- Gate：至少 1 条同 challenge 的有效证据；candidate hash 未在 ledger；是否已通过 verifier 可配置为软要求（默认建议需要，若为抢时或任务元数据允许可由 commander 证据直接提交并留下 rationale）；提交次数不超过每任务上限：显式配置 `maxSubmissionsPerTask` 时为硬上限；未显式配置时默认 `max(16, flags_total * 4)`（多 flag 任务按 flag 数缩放；flag 总数未知时为 16）。`arona_submit_flag` 回执与 `remainingAttempts()` 暴露 `attempts_remaining` / `attempts_limit`。
 - Ledger 以 `sha256(challengeId + "\0" + normalizedCandidate)` 唯一。数据库/日志只保存 hash；明文候选只在内存构造 HTTP body，响应解析后立即丢弃。
 - 拒绝候选不得自动枚举/爆破；commander 必须回到新证据/新假设。防止把评测 API 当作 flag oracle。
 - 收到明确错误后，记录 `rejected` 并对同一候选永久去重（本 run 内），且降低自动提交速率。
@@ -258,7 +270,10 @@ Node supervisor 把模型请求转换为受验证 JSON 经 stdin 传给 root 所
 
 ## 6. Storage 与 Artifact 合同
 
-- 所有运行文件位于 `stateDir`；每个 challenge：`work/<run>/<challenge>/`、`sessions/`、`logs/`。路径 ID 由内部生成的 UUID/ULID，不直接把不可信 `unique_code` 当路径名（或经严格白名单/编码）。- Workspace 子目录：`scratch/`、`artifacts/`、`home/`、`tmp/`；工具 UID 拥有这些目录，supervisor 只读/归档需 root 或权限协调。
+- 所有运行文件位于 `stateDir`；**稳定的 per-challenge 布局（v1.1）**：workspace = `work/challenges/<challengeId>/`，exec 日志 = `logs/challenges/<challengeId>/`，跨轮摘要 = `handoffs/<challengeId>/handoff.json`（均按内部稳定 id，与 `runId` 无关，跨轮/跨进程复用；`state/sessions/` 仍按 challengeId 存放 root-only JSONL）。路径 ID 由内部生成的 UUID/哈希，不直接把不可信 `unique_code` 当路径名。
+- Workspace 子目录：`scratch/`、`artifacts/`、`home/`、`tmp/`；工具 UID 拥有这些目录（0750）；`work/` 与 `work/challenges/` 祖先 root 所有 0711。**exec 日志目录保持 root 所有 0750**（`arona-exec` 以 supervisor euid 运行，要求 `outputDir` 归其 euid 且非 group/world 可写；同时保证工具 UID 不能读写/篡改 stdout/stderr 工件）；`state/logs` 树不向工具 UID 开放。
+- **跨轮摘要 handoff 位于 root-only `ARONA_STATE_DIR/handoffs/<challengeId>/handoff.json`（目录 0700、文件 0600）**，绝不放在工具 UID 拥有的 workspace 内（否则工具 UID 可重命名/替换目录或以 symlink 诱导 root supervisor 写任意文件）；`src/state/layout.ts` 读写前对路径各组件做 symlink 检查。GC 不触碰该目录。
+- 跨轮续做：每轮结束由 commander/supervisor 写入 handoff（outcome、flagsAccepted/Submitted/Total/Remaining、recoveryAttempts、summary、evidenceCount、round），下一轮 `buildTaskPrompt` 以 untrusted data 块注入 `artifacts/plan.md` 与续做指引。模型文件工具额外保留 `.arona-supervisor` 路径拒绝作为纵深防御。
 - 每次下载/解包/工具输出前检查 per-task/total 配额；超过时先清理 expired scratch/cache，保留已登记证据并标记 quota error；不得盲目写满 20 GiB。
 - Artifact 记录 size、sha256、MIME/类型（可后验）、challenge、createdAt。大文件只保留必要摘要/哈希；默认 --run 结束可按配置清理。
 
@@ -277,7 +292,32 @@ Node supervisor 把模型请求转换为受验证 JSON 经 stdin 传给 root 所
 7. **Budget/quota**：接近 deadline 时停止新任务、结束当前、close；写满 per-task 配额时错误可观测且不突破 total。
 8. **Vision/tool schema**：fake model 收到 image content 与 tool 调用；session.activeTools 精确匹配允许清单；系统 prompt 不包含 secret。
 
-## 8. 接口修订规则
+## 8. 模型层错误恢复与多 flag 续做（v1.1 合同补充）
+
+### 8.1 Model-layer transient error recovery
+
+- Pi 把 provider/gateway 失败归一为 assistant 消息 `stopReason:"error"` + `errorMessage`（`session.prompt()` 正常 resolve），也可能抛错；commander 的 driver loop 对两者统一处理。
+- 分类器 `src/agent/model-errors.ts#classifyModelError`：
+  - **recoverable**：403 HTML 网关/WAF 页面、408/409/425/429、5xx（含 Cloudflare 520–526/529）、连接重置/超时/流中断/网关 "temporarily unavailable"、无状态的 `ECONNRESET`/`fetch failed`/`socket hang up` 等；
+  - **permanent**：401/400/402/404/405/413/422 等、`invalid_api_key`/`forbidden_api_key`/`api key revoked`、配额/计费/策略、`model_not_found`、context length、请求过大等（不重试）。
+- 可恢复错误：在**同一 session** 上（Pi 已从 model projection 移除失败的 assistant turn）发送通用续跑消息 `MODEL_RECOVERY_PROMPT`（先刷新 `arona_task_status`、检查已有证据/工件、从剩余 flag 继续），指数退避（`ARONA_MODEL_RECOVERY_BASE_MS` 默认 2000，`ARONA_MODEL_RECOVERY_MAX_DELAY_MS` 默认 60000），最多 `ARONA_MODEL_RECOVERY_MAX_ATTEMPTS`（默认 8）次；已接受的 flag/提交/证据不丢。
+- 恢复中止时：仍有预算不足则 `budget_exhausted`；达上限报 `MODEL_ERROR_UNRECOVERED`；永久错误报 `MODEL_ERROR_UNRECOVERABLE`；若已接受部分 flag 则 outcome 为 `partial`（保留进度供重试）。
+- 日志事件：`model_error_recovery`（attempt/maxAttempts/delayMs/summary）、`model_error_unrecovered`、`model_error_unrecoverable`；session `handoff_json` 记录 `recoveryAttempts`。
+
+### 8.2 Multi-flag tools / prompt contract
+
+- `arona_task_status`：`flags_accepted`（supervisor 视图，含平台基线与 DB 接受）、`flags_accepted_total`、`flags_total`、`flags_remaining`、`challenge.flags_remaining`；`is_completed` 仅在平台 `isCompleted` 或 `flags_correct >= flags_total`（已知）或本地 `COMPLETED` 且计数一致时为 true——部分 flag 时不得误报 true。
+- `arona_task_finish`：允许 `completed | partial | budget_exhausted | failed`；已知剩余 flag 时拒绝 `completed`（`ok:false, error:"INCOMPLETE_FLAGS"`，返回 accepted/total/remaining 并引导继续），不触发 `onFinish`。
+- `arona_submit_flag`：回执 `data.attempts_remaining` / `attempts_limit`（见 §4.2 缩放规则）。
+- `buildTaskPrompt`：`Flags total / Flags already accepted / Flags remaining`、`Multiple flags / parts` 纪律段、`<<<PREVIOUS_HANDOFF` untrusted 块与 `Resume instructions`（详见 `src/prompts/system.ts`）。
+- 技能 `skills/task-triage-and-hypothesis-tracking` 与 `skills/evidence-and-submission-discipline` 同步多 flag 纪律（部分 flag ≠ 完成、跨轮交接）。
+
+### 8.3 Delegate caps（配置化，安全边界不变）
+
+- `ARONA_DELEGATE_DEADLINE_CAP_SECONDS`（默认 480，30..3600）、`ARONA_DELEGATE_MAX_TURNS`（默认 60，5..400）、`ARONA_DELEGATE_MAX_TOKENS`（默认 1000000，50000..12000000）。
+- 仍受 parent task deadline 截断、深度固定 1、队列上限 `limit + 2`、specialist 无 submit/delegate/finish、`abortAll()` 清理。
+
+## 9. 接口修订规则
 
 - 任何 worker 发现 Pi SDK 类型与本文不一致，先改文档/接口测试并经主负责人审阅，再改实现；不得静默改变字段语义。
 - 任何新增暴露给模型的工具，必须同步：TypeBox schema、结构化结果、权限检查、日志脱敏、失败测试、镜像/工具文档。

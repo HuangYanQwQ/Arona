@@ -289,7 +289,7 @@ export function buildFakeTools(deps: ToolBuildDeps, state: FakeToolState): ToolD
       parameters: Type.Object({ status: Type.String(), summary: Type.String() }),
       async execute(toolCallId, params) {
         state.finishCalls.push({ status: params.status, summary: params.summary });
-        const status = params.status === "failed" ? "failed" : params.status === "budget_exhausted" ? "budget_exhausted" : "completed";
+        const status = params.status === "failed" ? "failed" : params.status === "budget_exhausted" ? "budget_exhausted" : params.status === "partial" ? "partial" : "completed";
         try {
           deps.onFinish?.({ status, summary: params.summary });
         } catch {

@@ -252,6 +252,36 @@ describe("fs write symlink hardening", () => {
     expect(r.res.summary).toMatch(/symlink|escapes/);
     expect(readFileSyncText(outside)).toBe("alpha");
   });
+
+  it("denies reading or writing the reserved supervisor handoff directory", async () => {
+    env = makeEnv();
+    const deps = makeFsDeps(env);
+    // Create the supervisor directory + handoff file as the supervisor would.
+    const supDir = join(deps.challenge.workspace.root, ".arona-supervisor");
+    mkdirSync(supDir, { recursive: true });
+    writeFileSync(join(supDir, "handoff.json"), '{"outcome":"partial"}\n');
+    const tools = createFsTools(deps);
+    const read = toolByName(tools, "arona_read");
+    const write = toolByName(tools, "arona_write");
+    const ls = toolByName(tools, "arona_ls");
+    const rRead = await call(read, { path: ".arona-supervisor/handoff.json" });
+    expect(rRead.res.ok).toBe(false);
+    expect(String(rRead.res.error ?? rRead.res.summary)).toMatch(/reserved supervisor directory/i);
+    const rWrite = await call(write, { path: ".arona-supervisor/handoff.json", content: '{"outcome":"completed"}' });
+    expect(rWrite.res.ok).toBe(false);
+    expect(String(rWrite.res.error ?? rWrite.res.summary)).toMatch(/reserved supervisor directory/i);
+    expect(readFileSyncText(join(supDir, "handoff.json"))).toBe('{"outcome":"partial"}\n');
+    const rLs = await call(ls, { path: ".arona-supervisor" });
+    expect(rLs.res.ok).toBe(false);
+    // A symlink alias pointing at the reserved directory is rejected too (realpath check).
+    symlinkSync(supDir, join(deps.challenge.workspace.root, "alias-supervisor"));
+    const rAlias = await call(read, { path: "alias-supervisor/handoff.json" });
+    expect(rAlias.res.ok).toBe(false);
+    expect(String(rAlias.res.error ?? rAlias.res.summary)).toMatch(/reserved supervisor directory/i);
+    // Normal workspace files are unaffected.
+    const rOk = await call(write, { path: "artifacts/plan.md", content: "- plan\n" });
+    expect(rOk.res.ok).toBe(true);
+  });
 });
 
 function readFileSyncText(p: string): string {

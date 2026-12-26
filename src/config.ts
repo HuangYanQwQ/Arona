@@ -45,6 +45,24 @@ export interface ModelConfig {
   maxTokens: number;
 }
 
+export interface ModelRecoveryConfig {
+  /** Max recovery attempts after a recoverable model-layer error (0 disables recovery). */
+  maxAttempts: number;
+  /** Base exponential backoff delay (ms). */
+  baseDelayMs: number;
+  /** Cap for backoff delay (ms). */
+  maxDelayMs: number;
+}
+
+export interface DelegateConfig {
+  /** Per-specialist wall-clock cap (seconds); also bounded by the parent task deadline. */
+  deadlineCapSeconds: number;
+  /** Per-specialist turn cap. */
+  maxTurns: number;
+  /** Per-specialist token cap (input + output). */
+  maxTokens: number;
+}
+
 export interface RuntimeConfig {
   stateDir: string;
   workspaceDir: string;
@@ -58,6 +76,8 @@ export interface RuntimeConfig {
   totalStorageMb: number;
   logLevel: "debug" | "info" | "warn" | "error" | "silent";
   extraBody: Record<string, unknown> | undefined;
+  modelRecovery: ModelRecoveryConfig;
+  delegate: DelegateConfig;
 }
 
 export interface IsolationConfig {
@@ -181,6 +201,21 @@ export function loadConfig(env: Env, redactor: Redactor = defaultRedactor): Aron
 
   const logLevel = parseEnum("ARONA_LOG_LEVEL", env.ARONA_LOG_LEVEL, ["debug", "info", "warn", "error", "silent"] as const, "info");
 
+  // Model-layer transient error recovery (commander loop). Defaults are conservative: a
+  // handful of attempts with exponential backoff bounded by the task deadline.
+  const modelRecovery: ModelRecoveryConfig = {
+    maxAttempts: parseIntStrict("ARONA_MODEL_RECOVERY_MAX_ATTEMPTS", env.ARONA_MODEL_RECOVERY_MAX_ATTEMPTS, 8, 0, 64),
+    baseDelayMs: parseIntStrict("ARONA_MODEL_RECOVERY_BASE_MS", env.ARONA_MODEL_RECOVERY_BASE_MS, 2000, 0, 600_000),
+    maxDelayMs: parseIntStrict("ARONA_MODEL_RECOVERY_MAX_DELAY_MS", env.ARONA_MODEL_RECOVERY_MAX_DELAY_MS, 60_000, 0, 600_000),
+  };
+
+  // Specialist delegate caps (depth 1, queue/concurrency limits remain enforced separately).
+  const delegate: DelegateConfig = {
+    deadlineCapSeconds: parseIntStrict("ARONA_DELEGATE_DEADLINE_CAP_SECONDS", env.ARONA_DELEGATE_DEADLINE_CAP_SECONDS, 480, 30, 3600),
+    maxTurns: parseIntStrict("ARONA_DELEGATE_MAX_TURNS", env.ARONA_DELEGATE_MAX_TURNS, 60, 5, 400),
+    maxTokens: parseIntStrict("ARONA_DELEGATE_MAX_TOKENS", env.ARONA_DELEGATE_MAX_TOKENS, 1_000_000, 50_000, 12_000_000),
+  };
+
   let extraBody: Record<string, unknown> | undefined;
   if (env.LLM_EXTRA_BODY !== undefined && env.LLM_EXTRA_BODY !== "") {
     try {
@@ -221,6 +256,8 @@ export function loadConfig(env: Env, redactor: Redactor = defaultRedactor): Aron
       totalStorageMb,
       logLevel,
       extraBody,
+      modelRecovery,
+      delegate,
     },
     isolation: { toolUidMin, toolUidMax, toolUid, toolGid, allowNonRootDev },
   };

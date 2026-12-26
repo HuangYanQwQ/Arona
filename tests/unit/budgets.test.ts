@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { computeRunDeadline, allocateTaskBudget, makeTracker, SessionBudget } from "../../src/controller/budgets.js";
+import { computeRunDeadline, allocateTaskBudget, computeSessionLimits, makeTracker, SessionBudget } from "../../src/controller/budgets.js";
 
 describe("budgets", () => {
   it("computes run deadline with bounded teardown reserve", () => {
@@ -52,5 +52,31 @@ describe("budgets", () => {
     expect(b.isHardExceeded()).toBe(false);
     b.addUsage(400, 200);
     expect(b.isHardExceeded()).toBe(true);
+  });
+});
+
+describe("computeSessionLimits calibration (P1-1)", () => {
+  it("gives long tasks enough turns (1800s -> >= 120 turns) and clamps tiny/huge windows", () => {
+    const long = computeSessionLimits(1800);
+    expect(long.maxTurns).toBeGreaterThanOrEqual(120);
+    expect(long.maxTurns).toBeLessThanOrEqual(240);
+    expect(long.maxTokens).toBe(14_400_000); // 1800 * 8000, under the 24M cap
+    // 10-minute solve round: 600s -> 83 turns (old formula gave 28).
+    const medium = computeSessionLimits(600);
+    expect(medium.maxTurns).toBe(83);
+    expect(medium.maxTokens).toBe(4_800_000);
+    // Tiny window floors at 12 turns / 400k tokens.
+    expect(computeSessionLimits(5)).toEqual({ maxTurns: 12, maxTokens: 400_000 });
+    // Huge window caps at 240 turns / 24M tokens.
+    expect(computeSessionLimits(7 * 24 * 3600)).toEqual({ maxTurns: 240, maxTokens: 24_000_000 });
+  });
+
+  it("allocateTaskBudget uses the calibrated limits consistently", () => {
+    const d = computeRunDeadline(0, 100000, 0);
+    const b = allocateTaskBudget(d, 0, 1, { minTaskSeconds: 15, maxTaskSeconds: 1800 });
+    expect(b.grantedSeconds).toBe(1800);
+    const lim = computeSessionLimits(b.grantedSeconds);
+    expect(b.maxTurns).toBe(lim.maxTurns);
+    expect(b.maxTokens).toBe(lim.maxTokens);
   });
 });

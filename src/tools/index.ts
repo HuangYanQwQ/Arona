@@ -693,8 +693,16 @@ export function createTaskStatusTool(deps: ToolBuildDeps): ToolDefinition {
       }
       const rawDescription = redactor.redactString(challenge.challenge.descriptionText ?? "");
       const description = truncateUtf8(rawDescription, DESCRIPTION_LIMIT_BYTES);
-      const flagsTotal = chRow?.flags_total ?? challenge.challenge.flagsTotal;
+      const flagsTotal = chRow?.flags_total ?? st.flagsTotal ?? challenge.challenge.flagsTotal;
       const flagsCorrect = chRow?.flags_correct ?? challenge.challenge.flagsCorrect;
+      // Effective accepted count: supervisor view (DB accepted + platform baseline) is primary.
+      const flagsAcceptedEffective = Math.max(st.flagsAccepted ?? 0, flagsCorrect ?? 0);
+      const totalKnown = typeof flagsTotal === "number" && flagsTotal > 0;
+      const flagsRemaining = totalKnown ? Math.max(0, (flagsTotal as number) - flagsAcceptedEffective) : null;
+      // Completion requires the platform's isCompleted flag OR every expected flag confirmed.
+      // A local COMPLETED row is only trusted when the flag counts agree (or the total is unknown).
+      const rowCompleted = chRow?.status === "COMPLETED" && (!totalKnown || flagsAcceptedEffective >= (flagsTotal as number));
+      const isCompleted = challenge.challenge.isCompleted === true || rowCompleted || (totalKnown && flagsAcceptedEffective >= (flagsTotal as number));
       const containerStatus = challenge.challenge.containerStatus;
       const name = redactor.redactString(challenge.challenge.name ?? "");
 
@@ -705,6 +713,9 @@ export function createTaskStatusTool(deps: ToolBuildDeps): ToolDefinition {
         deadline_ms: challenge.deadlineMs,
         flags_accepted: st.flagsAccepted,
         flags_submitted: st.flagsSubmitted,
+        flags_accepted_total: flagsAcceptedEffective,
+        flags_total: flagsTotal,
+        flags_remaining: flagsRemaining,
         turns: st.turns,
         evidence_count: evidenceCount,
         evidence_ids_recent: evidenceIds,
@@ -721,14 +732,15 @@ export function createTaskStatusTool(deps: ToolBuildDeps): ToolDefinition {
           container_status: containerStatus !== null ? redactor.redactString(containerStatus) : null,
           flags_total: flagsTotal,
           flags_correct: flagsCorrect,
-          is_completed: challenge.challenge.isCompleted === true || chRow?.status === "COMPLETED",
+          flags_remaining: flagsRemaining,
+          is_completed: isCompleted,
           address_needs_inspection: challenge.challenge.addressNeedsInspection === true,
         },
       };
 
       const summary = truncateUtf8(
         `status=${st.status} remaining_ms=${remainingMs} flags_accepted=${st.flagsAccepted} flags_submitted=${st.flagsSubmitted} turns=${st.turns} evidence=${evidenceCount} submissions=${subs.length}` +
-          `\nchallenge: ${name || "(unnamed)"} flags=${flagsCorrect ?? "?"}/${flagsTotal ?? "?"} addresses=${addresses.length > 0 ? addresses.join(", ") : "(none)"}`,
+          `\nchallenge: ${name || "(unnamed)"} flags=${flagsAcceptedEffective}/${flagsTotal ?? "?"}${flagsRemaining !== null ? ` remaining=${flagsRemaining}` : ""} completed=${isCompleted} addresses=${addresses.length > 0 ? addresses.join(", ") : "(none)"}`,
         2048,
       );
       const result: AronaToolResult = { ok: true, summary, data };
@@ -805,6 +817,13 @@ export function createSubmitFlagTool(deps: ToolBuildDeps): ToolDefinition {
         // Only a confirmed acceptance is ok:true. Rejected, ambiguous, pending (not yet verified) and
         // duplicate receipts must not read as success to the model.
         const ok = inferred === "accepted";
+        const attempts = (() => {
+          try {
+            return deps.submission.remainingAttempts?.(challenge.challengeId, challenge.challenge.uniqueCode);
+          } catch {
+            return undefined;
+          }
+        })();
         const data: JsonObject = {
           receipt_id: receipt.id,
           candidate_hash_prefix: hash.slice(0, 16),
@@ -814,8 +833,9 @@ export function createSubmitFlagTool(deps: ToolBuildDeps): ToolDefinition {
           evidence_ids: evidenceIds,
           message: safeMessage,
           created_at: receipt.createdAt,
+          ...(attempts !== undefined ? { attempts_remaining: attempts.remaining, attempts_limit: attempts.limit } : {}),
         };
-        const summary = `submit candidate sha256=${hash.slice(0, 16)} result=${inferred}${safeMessage ? ` message=${safeMessage}` : ""}`;
+        const summary = `submit candidate sha256=${hash.slice(0, 16)} result=${inferred}${attempts !== undefined ? ` attempts_remaining=${attempts.remaining}/${attempts.limit}` : ""}${safeMessage ? ` message=${safeMessage}` : ""}`;
         const result: AronaToolResult = {
           ok,
           summary,
@@ -847,15 +867,49 @@ export function createSubmitFlagTool(deps: ToolBuildDeps): ToolDefinition {
 }
 
 export function createTaskFinishTool(deps: ToolBuildDeps): ToolDefinition {
-  const { services } = deps;
+  const { services, challenge } = deps;
   const redactor = services.redactor;
+  const db = services.db;
+
+  /** Resolve total flags and accepted flags from supervisor state + DB baseline. */
+  const flagProgress = (): { total: number | null; accepted: number; remaining: number | null; platformCompleted: boolean } => {
+    let total: number | null =
+      typeof challenge.challenge.flagsTotal === "number" && challenge.challenge.flagsTotal > 0 ? challenge.challenge.flagsTotal : null;
+    let accepted = 0;
+    try {
+      for (const r of db.listSubmissions(challenge.challengeId)) {
+        if (r.inferred_result === "gate_rejected" || r.inferred_result === "duplicate") continue;
+        if (r.inferred_result === "accepted") accepted += 1;
+      }
+      const row = db.getChallenge(services.runId, challenge.challenge.uniqueCode);
+      if (row) {
+        if (total === null && typeof row.flags_total === "number" && row.flags_total > 0) total = row.flags_total;
+        if (typeof row.flags_correct === "number" && row.flags_correct > accepted) accepted = row.flags_correct;
+      }
+    } catch {
+      /* best effort */
+    }
+    const st = deps.getStatus?.();
+    if (st && typeof st.flagsTotal === "number" && st.flagsTotal > 0 && total === null) total = st.flagsTotal;
+    if (st && typeof st.flagsAccepted === "number" && st.flagsAccepted > accepted) accepted = st.flagsAccepted;
+    let platformCompleted = challenge.challenge.isCompleted === true;
+    try {
+      const row = db.getChallenge(services.runId, challenge.challenge.uniqueCode);
+      if (row?.status === "COMPLETED" && (total === null || accepted >= total)) platformCompleted = true;
+    } catch {
+      /* best effort */
+    }
+    const remaining = total !== null ? Math.max(0, total - accepted) : null;
+    return { total, accepted, remaining, platformCompleted };
+  };
+
   return {
     name: "arona_task_finish",
     label: "Finish task",
     description:
-      "Signal to the supervisor that work on this challenge should stop (commander only). status must be one of completed, budget_exhausted, failed; summary is a short redacted handoff statement of what was achieved and what remains.",
+      "Signal to the supervisor that work on this challenge should stop (commander only). status must be one of completed, partial, budget_exhausted, failed. `completed` is only accepted when every expected flag is confirmed (or the total is unknown / the platform reports completion); if flags remain it returns INCOMPLETE_FLAGS and does not stop the task. Use `partial` with a handoff summary when some flags are accepted but others remain and time is short. summary is a short redacted handoff statement of what was achieved and what remains.",
     parameters: Type.Object({
-      status: Type.Union([Type.Literal("completed"), Type.Literal("budget_exhausted"), Type.Literal("failed")]),
+      status: Type.Union([Type.Literal("completed"), Type.Literal("partial"), Type.Literal("budget_exhausted"), Type.Literal("failed")]),
       summary: Type.String({ minLength: 1, maxLength: 8192 }),
     }),
     execute: async (_toolCallId, params) => {
@@ -864,13 +918,33 @@ export function createTaskFinishTool(deps: ToolBuildDeps): ToolDefinition {
         return errorResult(r, true);
       }
       const p = (params ?? {}) as { status?: unknown; summary?: unknown };
-      const allowed = ["completed", "budget_exhausted", "failed"] as const;
+      const allowed = ["completed", "partial", "budget_exhausted", "failed"] as const;
       if (typeof p.status !== "string" || !(allowed as readonly string[]).includes(p.status)) {
-        const r: AronaToolResult = { ok: false, summary: "status must be completed, budget_exhausted or failed", error: "INVALID_STATUS" };
+        const r: AronaToolResult = { ok: false, summary: "status must be completed, partial, budget_exhausted or failed", error: "INVALID_STATUS" };
         return errorResult(r, true);
       }
       const status = p.status as (typeof allowed)[number];
       const safeSummary = truncateUtf8(redactor.redactString(typeof p.summary === "string" ? p.summary : ""), 2048);
+      const progress = flagProgress();
+      const knownRemaining = progress.total !== null && progress.remaining !== null && progress.remaining > 0;
+      if (status === "completed" && knownRemaining && !progress.platformCompleted) {
+        const r: AronaToolResult = {
+          ok: false,
+          summary:
+            `INCOMPLETE_FLAGS: cannot finish as completed with ${progress.remaining} of ${progress.total} flag(s) remaining ` +
+            `(accepted ${progress.accepted}/${progress.total}). Continue exploring for the remaining flags; ` +
+            `if time is nearly out, call arona_task_finish with status "partial" or "budget_exhausted" and a handoff summary.`,
+          error: "INCOMPLETE_FLAGS",
+          data: {
+            finished: false,
+            status: "rejected",
+            flags_accepted: progress.accepted,
+            flags_total: progress.total,
+            flags_remaining: progress.remaining,
+          },
+        };
+        return errorResult(r, true);
+      }
       let hookInvoked = false;
       try {
         if (typeof deps.onFinish === "function") {
@@ -885,7 +959,15 @@ export function createTaskFinishTool(deps: ToolBuildDeps): ToolDefinition {
       const result: AronaToolResult = {
         ok: true,
         summary: `task finish requested: status=${status}`,
-        data: { finished: true, status, summary: safeSummary, hook_invoked: hookInvoked },
+        data: {
+          finished: true,
+          status,
+          summary: safeSummary,
+          hook_invoked: hookInvoked,
+          flags_accepted: progress.accepted,
+          flags_total: progress.total,
+          flags_remaining: progress.remaining,
+        },
       };
       return okResult(result);
     },

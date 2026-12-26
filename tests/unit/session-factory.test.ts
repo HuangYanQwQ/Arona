@@ -329,4 +329,44 @@ describe("session-factory", () => {
     // May find repo skills if present in cwd; only assert the explicit missing project root doesn't crash.
     expect(dir === undefined || typeof dir === "string").toBe(true);
   });
+
+  it("compaction is disabled by default and can be enabled via ARONA_PI_COMPACTION_ENABLED=1 with token settings", async () => {
+    {
+      const { env, rt } = await setup();
+      const ctx = makeChallengeContext(env);
+      const f = makeStubDeps(env);
+      const res = await createAronaSession(
+        { services: env.services, config: env.config, runtime: rt.runtime, model: rt.model, toolFactory: f.toolFactory },
+        { role: "commander", challenge: ctx, sessionId: "sess_c0", ...f.stubs },
+      );
+      active.push({ handle: res.handle });
+      expect(res.handle.session.autoCompactionEnabled).toBe(false);
+    }
+    {
+      const prevEnabled = process.env.ARONA_PI_COMPACTION_ENABLED;
+      const prevReserve = process.env.ARONA_PI_COMPACTION_RESERVE_TOKENS;
+      const prevKeep = process.env.ARONA_PI_COMPACTION_KEEP_RECENT_TOKENS;
+      process.env.ARONA_PI_COMPACTION_ENABLED = "1";
+      process.env.ARONA_PI_COMPACTION_RESERVE_TOKENS = "8192";
+      process.env.ARONA_PI_COMPACTION_KEEP_RECENT_TOKENS = "12000";
+      try {
+        const { env, rt } = await setup();
+        const ctx = makeChallengeContext(env);
+        const f = makeStubDeps(env);
+        const res = await createAronaSession(
+          { services: env.services, config: env.config, runtime: rt.runtime, model: rt.model, toolFactory: f.toolFactory },
+          { role: "commander", challenge: ctx, sessionId: "sess_c1", ...f.stubs },
+        );
+        active.push({ handle: res.handle });
+        expect(res.handle.session.autoCompactionEnabled).toBe(true);
+      } finally {
+        if (prevEnabled === undefined) delete process.env.ARONA_PI_COMPACTION_ENABLED;
+        else process.env.ARONA_PI_COMPACTION_ENABLED = prevEnabled;
+        if (prevReserve === undefined) delete process.env.ARONA_PI_COMPACTION_RESERVE_TOKENS;
+        else process.env.ARONA_PI_COMPACTION_RESERVE_TOKENS = prevReserve;
+        if (prevKeep === undefined) delete process.env.ARONA_PI_COMPACTION_KEEP_RECENT_TOKENS;
+        else process.env.ARONA_PI_COMPACTION_KEEP_RECENT_TOKENS = prevKeep;
+      }
+    }
+  });
 });

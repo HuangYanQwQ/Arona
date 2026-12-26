@@ -106,14 +106,14 @@ export function makeChallengeContext(
 ): ChallengeContext {
   const uniqueCode = opts.uniqueCode ?? "task_alpha";
   const challengeId = opts.challengeId ?? `ch_${uniqueCode}`;
-  const challengeRoot = join(env.workspaceDir, env.services.runId, challengeId);
+  const challengeRoot = join(env.workspaceDir, "challenges", challengeId);
   const workspace: WorkspaceLayout = {
     root: challengeRoot,
     scratch: join(challengeRoot, "scratch"),
     artifacts: join(challengeRoot, "artifacts"),
     home: join(challengeRoot, "home"),
     tmp: join(challengeRoot, "tmp"),
-    logs: join(env.stateDir, "logs", env.services.runId, challengeId),
+    logs: join(env.stateDir, "logs", "challenges", challengeId),
   };
   const sessionDir = join(env.sessionsDir, challengeId);
   for (const d of [workspace.root, workspace.scratch, workspace.artifacts, workspace.home, workspace.tmp, workspace.logs, sessionDir]) {

@@ -71,7 +71,8 @@ For every hypothesis, follow the loop: observe -> state reproducible hypothesis 
 - A binary leads to a service: combine `binary-analysis-and-exploitation` for the bug with `exploit-development-workflow` for the remote interaction.
 - A foothold reveals internal hosts/credentials: switch to `multi-stage-pivot-and-tunneling` (network) or `cloud-attack-surface` (tokens/APIs).
 - An interactive or long-running tool is needed: use `interactive-shells-and-background-jobs` patterns.
-- If the task has multiple flags/components, track which are done in `artifacts/plan.md`; don't stop after the first if more remain.
+- If the task has multiple flags/components, track which are done in `artifacts/plan.md`; don't stop after the first if more remain. After every accepted flag, call `arona_task_status` and read `flags_remaining`; one accepted flag is NOT completion while `flags_remaining > 0`. Re-enumerate untested surfaces (different endpoints/routes, roles, files/layers, services, protocols) instead of stopping.
+- For a handoff to a later round, keep `artifacts/plan.md` current: flags found (evidence id + where/how), hypotheses ruled out, and surfaces not yet explored.
 
 ## 6. Deciding to submit
 

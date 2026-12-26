@@ -247,6 +247,8 @@ SQLite（WAL）中至少：
 
 Session JSONL 由 Pi/SessionManager 保存到 `ARONA_STATE_DIR/sessions`，权限 0600；工具 uid 不能读取。状态迁移幂等，write transaction 保证不重复 start/submit。原始 flag/candidate 如需落日志只存掩码/哈希；提交时必须用内存中候选，不得从明文日志回读。
 
+**稳定 per-challenge 布局（v1.1）**：workspace 位于 `ARONA_WORKSPACE_DIR/challenges/<challengeId>/`（`scratch/ artifacts/ home/ tmp/` 归工具 UID；`challenges/` 祖先 0711），exec 日志位于 root 所有的 `ARONA_STATE_DIR/logs/challenges/<challengeId>/`（0750、owner root——`arona-exec` 以 supervisor euid 运行，要求 `outputDir` 归其 euid 且非 group/world 可写），跨轮摘要位于 root-only `ARONA_STATE_DIR/handoffs/<challengeId>/handoff.json`（0700/0600，拒绝 symlink；不放在工具 UID 可写的 workspace 内）；sessions/evidence/submissions 仍按稳定 `challengeId` 存储。因此同一 `solve` 的多轮重试（甚至新进程）共享工件、证据与续做摘要。`PARTIAL` 状态表示已知 `flags_total` 未满足的部分完成，调度器会把它重新入队重试（`retryUnfinished`，round gap 由 `solve --gap` 控制）。
+
 ## 9. 六域能力与工具预算
 
 工具选择优先级：Pi 原生 → Debian/Kali 发行包 → 官方静态二进制/模板 → Python 成熟库 → 少量 Rust 自研 glue。版本必须 pin 或记录 lock/SBOM，不以 `@latest` 进入正式镜像。
