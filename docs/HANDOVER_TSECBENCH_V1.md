@@ -186,3 +186,34 @@ bash scripts/test.sh --skip-rust   # 可选：完整本地套件
 - `--storage-opt size=20G` 在宿主 overlay 上无效；资源约束以 cgroup（`--cpus=8 --memory=16g`）+ Arona 存储配额
   (`ARONA_TOTAL_STORAGE_MB`/`ARONA_PER_TASK_STORAGE_MB`) 近似实现（交接时未改代码强制 20G）。
 - Git tag `v0.1.0` 仍指向旧提交 `97eb651`（未移动）；Release 资产仍是旧版本构建。若要发布新版本，按 `docs/RELEASE.md`。
+
+## 8. 附：复核确认的补充发现（追加于 2026-12-26 16:30）
+
+以下均已在当前 `HEAD` 代码上再次核对 file:line（可供下一 Goal 直接引用）：
+
+1. **`stopReason="error"` 的事件分支是空操作**（`src/agent/commander.ts:407-411`）：`message_end` 里对
+   `msg.stopReason === "error" || "aborted"` 仅有一个空 `if (aborted) { /* keep flags */ }`，对 `error` 完全无动作；
+   `session.prompt()` 返回后也不会进一步判断最后一条 assistant 是否以 `error` 结束（`src/agent/commander.ts:435-446`
+   只在 `prompt()` *throw* 时才落 failed——实测 403 是被 Pi 归一成 assistant 消息 `stopReason:"error"` + `errorMessage`，
+   `prompt()` 正常 resolve）。因此 `c-03` 的 403 既未触发 Pi 内置 retry（正则不含 403），也不会被 commander 续跑，
+   直接走到 `no_finish_signal` 分支（`src/agent/commander.ts:558-565`）。
+2. **`arona_task_status` 的 `is_completed` 可能在部分 flag 时误报 true**（`src/tools/index.ts:724`）：
+   `is_completed: challenge.challenge.isCompleted === true || chRow?.status === "COMPLETED"`，而 `chRow.status` 由 scheduler
+   在 `outcome.status==="completed"` 时更新（`src/controller/scheduler.ts:514-516`），部分 flag 的自然结束也会被标成
+   `COMPLETED` → 模型在下一轮读到 `is_completed:true` 却 `flags=2/4`（误导性信号）。建议以平台 `isCompleted` 或
+   `flags_correct >= flags_total` 为准，并同时输出 `flags_remaining`。
+3. **提交限额固定 16 次/题**（`src/controller/submission.ts:20,184-186`）：多 flag 题（4/6 flags）与多轮重试共享
+   同一 `challengeId` 的计数（`listSubmissions(challengeId)` 不分 runId），多轮探索可能较早耗尽；建议按 `flagsTotal`
+   缩放限额（如 `max(16, flagsTotal*4)`）或对多轮显式提高，并在 receipt 中返回 `attempts_remaining`。
+4. **跨轮证据/提交状态只按 `challenge_id` 持久化**（`src/state/db.ts:83-100, 408-421`）：同一 slot 卷下多轮
+   `solve` 复用同一 `challengeId`（`safeIdFrom(code)`，`src/controller/scheduler.ts:67-74`），因此已提交候选的去重与证据 id
+   跨轮仍有效（好）；但 `flagsCorrect` 基线初值来自平台列表刷新（`db.upsertChallenge` 的 `ON CONFLICT` 仅更新
+   raw/flags 列，`src/state/db.ts:331-340`），而 `buildTaskPrompt` 不输出 `flags_correct`，新轮次 commander 仅从
+   `arona_task_status` 才能得知已接受 flag 数——建议在初始任务提示中直接带上 `flags_correct/flags_total`。
+5. **会话/技能旁证**：`skills/task-triage-and-hypothesis-tracking/SKILL.md:74` 已有“多 flag 题在 artifacts/plan.md 跟踪、
+   不要拿到第一个就停”的一句，可在 commander 提示与 `arona_task_finish` 语义上进一步硬约束；
+   `skills/evidence-and-submission-discipline/SKILL.md:86-104` 的“提交与完成”段可补充“部分 flag ≠ 完成”。
+6. **`--gap` 参数确实未使用**（`src/index.ts:225,231` 解析，但 `:275-278` 构造 scheduler 时未传；scheduler 轮间固定
+   `Math.min(5000, ...)` 于 `src/controller/scheduler.ts:258-260`）。属于死参数，修复或移除均可。
+7. **镜像 dist 与 src 一致**：已核对 `dist/controller/budgets.js` 的 `shareMs*0.9` 与 `src/controller/budgets.ts:51-52`
+   一致，评测时使用的 `arona:local`（构建于 `4103b8a`）即当前 `src` 行为；audit 中关于“运行时代码公式不同”的猜测不成立。
