@@ -234,4 +234,4 @@
 ### 10.4 尚未验证 / 阻塞
 
 - 真实 Tsecbench v1 端到端复测：**BLOCKED**——当前环境 `BENCHMARK_BASE_URL=MISSING`、`BENCHMARK_TOKEN=MISSING`（`LLM_MODEL=MISSING`；`LLM_API_KEY` 已 revoke）。解法：用户/平台注入临时票据 + VPN profile，按 HANDOVER §3 流程运行 `scripts/v1_eval_orchestrator.py`（仅 v1），评测后清理临时凭据并如实回填分数。
-- GitHub Actions：本地提交并 push 后需确认 4 个 job 全绿（本节在 push 后补充运行号）。
+- GitHub Actions：本地提交 `f00567f`（v1.1 改进）+ `a2e6307`（secret-scan allowlist 修复，新增合成占位 token 测试夹具）已 push 到 `origin/main`。CI run `52009477168`（`a2e6307`）4/4 jobs 全绿：TypeScript / Rust / Secret scan / Docker image（size gate + history/export secret scan）。首次 push 的 run `52009146044` 的 secret-scan job 因新跟踪的 `tests/unit/config-limits.test.ts` 占位 token 形态失败，已通过 `scripts/secret-scan.allow` 精确 allowlist 修复（与既有 `config.test.ts` 条目同形）。
