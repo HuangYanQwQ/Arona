@@ -250,6 +250,7 @@
 | Agent/模型 | Arona（`arona:local` = v1.1 代码，`sha256:12abb4d17310...`）/ `deepseek-v4.1-flash-1214`（thinking max） |
 | 资源 | 3 槽位并行容器（2.6 CPU / 5 GiB each，host network，独立 state volume，工具 UID 20001..20003） |
 | 方式 | host `scripts/v1_eval_orchestrator.py`（SDK 管 start/close；多 pass、partial 1.5×、stall 0.6×、writeoff=4） |
+| 代码版本 | `4b29893`（v1.1 最终代码 + 镜像 `sha256:12abb4d17310...`）；评测后修复提交 `6e2011f`（编排器 start 丢失响应恢复 + report 合并保留最佳 final）；CI run `52250202322`（`6e2011f`）4/4 jobs 全绿 |
 | 结果 | **19300 / 23000（83.9%）**；**61 / 74 flags**；55 题满分 + 1 题部分（`b-02` 3/6，+900）+ 7 题零分 |
 
 > 说明：本次平台最终 `final_score` 页面未取得（评测结束后浏览器会话失效，SDK list 返回 409
