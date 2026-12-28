@@ -49,9 +49,9 @@ function makeFakeSdk(): { dir: string; env: Record<string, string>; reportPath: 
     statePath,
     JSON.stringify({
       challenges: [
-        { unique_code: "PART-1", difficulty: "medium", total_score: 1200, flag_count: 4, correct_flag_count: 2, is_completed: false },
-        { unique_code: "FRESH-1", difficulty: "hard", total_score: 1800, flag_count: 1, correct_flag_count: 0, is_completed: false },
-        { unique_code: "DEAD-1", difficulty: "hard", total_score: 500, flag_count: 1, correct_flag_count: 0, is_completed: false },
+        { unique_code: "PART-1", difficulty: "medium", total_score: 1200, flag_count: 4, correct_flag_count: 2, is_completed: false, container_status: "stopped", container_addr: [] },
+        { unique_code: "FRESH-1", difficulty: "hard", total_score: 1800, flag_count: 1, correct_flag_count: 0, is_completed: false, container_status: "stopped", container_addr: [] },
+        { unique_code: "DEAD-1", difficulty: "hard", total_score: 500, flag_count: 1, correct_flag_count: 0, is_completed: false, container_status: "stopped", container_addr: [] },
       ],
       active: 0,
       starts: [],
@@ -101,15 +101,39 @@ class TSecBenchmark:
     def list_challenges(self):
         with _Locked():
             s = _load()
+            if s.get("fail_list_after_start") and s.get("starts"):
+                s["fail_list_after_start"] = False
+                _save(s)
+                raise TSecConnectionError("simulated post-run list failure (e.g. task finished)")
         return [_C(c) for c in s["challenges"]]
     def start_challenge(self, code):
         with _Locked():
             s = _load()
+            errs = s.get("start_error_once") or {}
+            if errs.get(code):
+                # Simulate a lost response: the platform created the container, but the client
+                # got a transport error (the real-world a-08 orphan case).
+                errs[code] = False
+                s["start_error_once"] = errs
+                if s["active"] >= 3:
+                    raise InvalidState("max active challenge instances reached (3)")
+                s["active"] += 1
+                s["starts"].append(code)
+                for ch in s["challenges"]:
+                    if ch["unique_code"] == code:
+                        ch["container_status"] = "available"
+                        ch["container_addr"] = ["10.0.0.5:8080"]
+                _save(s)
+                raise TSecConnectionError("request to https://bench.example.invalid/openapi/v1/challenges/start failed: simulated reset")
             if s["active"] >= 3:
                 raise InvalidState("max active challenge instances reached (3)")
             s["active"] += 1
             s["starts"].append(code)
             s["order"].append({"op": "start", "code": code, "t": time.time()})
+            for ch in s["challenges"]:
+                if ch["unique_code"] == code:
+                    ch["container_status"] = "available"
+                    ch["container_addr"] = ["10.0.0.5:8080"]
             _save(s)
         return _StartRes(code)
     def close_challenge(self, code):
@@ -118,6 +142,10 @@ class TSecBenchmark:
             s["active"] = max(0, s["active"] - 1)
             s["closes"].append(code)
             s["order"].append({"op": "close", "code": code, "t": time.time()})
+            for ch in s["challenges"]:
+                if ch["unique_code"] == code:
+                    ch["container_status"] = "stopped"
+                    ch["container_addr"] = []
             _save(s)
         return {"ok": True}
 `,
@@ -344,5 +372,111 @@ describe.skipIf(!HAS_PYTHON || !existsSync(ORCH))("v1 orchestrator multi-pass dr
     expect(report.pass_log[0]!.skipped.some((s) => s.code === "DEAD-1" && /written off/i.test(s.reason))).toBe(true);
     expect(report.pass_log[0]!.items.map((i) => i.code).sort()).toEqual(["FRESH-1", "PART-1"]);
     expect(report.first_started_at_utc).toBe("2026-01-01T00:00:00Z");
+  }, 90_000);
+});
+
+describe("v1 orchestrator robustness fixes (real-eval follow-up)", () => {
+  it("recovers when start_challenge fails with a transport error after creating the container (orphan reuse, no slot starvation)", () => {
+    const { env, reportPath, statePath } = makeFakeSdk();
+    // Inject: a-08 start creates container but throws TSecConnectionError once.
+    const st = JSON.parse(readFileSync(statePath, "utf8")) as { challenges: Array<Record<string, unknown>>; start_error_once?: Record<string, boolean> };
+    st.start_error_once = { "FRESH-1": true };
+    writeFileSync(statePath, JSON.stringify(st));
+    writeFileSync(
+      env["FAKE_ORCH_SCRIPT"]!,
+      JSON.stringify({
+        "PART-1": [{ correct: 4, completed: true, flag_count: 4 }],
+        "FRESH-1": [{ correct: 1, completed: true, flag_count: 1 }],
+        "DEAD-1": [{ correct: 0, completed: false, flag_count: 1 }],
+      }),
+    );
+    const r = spawnSync(
+      "python3",
+      [ORCH, "--slots", "1", "--passes", "1", "--minutes", "4", "--total-minutes", "30", "--min-minutes", "1", "--report", reportPath],
+      { cwd: ROOT, env, encoding: "utf8", timeout: 60_000 },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stderr).toContain("reusing available container for FRESH-1");
+    const report = JSON.parse(readFileSync(reportPath, "utf8")) as { results: Array<Record<string, unknown>> };
+    const fresh = report.results.find((x) => x["code"] === "FRESH-1")!;
+    expect((fresh["final"] as Record<string, unknown>)["is_completed"]).toBe(true);
+    // No orphan left behind: active count back to 0, starts == closes for every container.
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as { active: number; starts: string[]; closes: string[] };
+    expect(state.active).toBe(0);
+    expect(state.starts.length).toBe(state.closes.length);
+  }, 90_000);
+
+  it("keeps the best prior final when a later run records final=None (interrupted run) or a stale lower count", () => {
+    const { env, reportPath } = makeFakeSdk();
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        mode: "v1_parallel_orchestrator",
+        started_at_utc: "2026-01-01T00:00:00Z",
+        results: [
+          { code: "PART-1", final: { is_completed: false, correct_flag_count: 2, flag_count: 4 }, attempts: 2 },
+          { code: "FRESH-1", final: { is_completed: true, correct_flag_count: 1, flag_count: 1 }, attempts: 1 },
+          { code: "DEAD-1", final: { is_completed: false, correct_flag_count: 0, flag_count: 1 }, attempts: 1 },
+        ],
+        errors: [],
+        history: {
+          "PART-1": { attempts: 2, best_correct: 2, zero_progress_streak: 0, last_outcome: "partial" },
+          "FRESH-1": { attempts: 1, best_correct: 1, zero_progress_streak: 0, last_outcome: "completed" },
+        },
+      }),
+    );
+    writeFileSync(
+      env["FAKE_ORCH_SCRIPT"]!,
+      JSON.stringify({
+        "PART-1": [{ correct: 4, completed: true, flag_count: 4 }],
+        "FRESH-1": [{ correct: 1, completed: true, flag_count: 1 }],
+        "DEAD-1": [{ correct: 0, completed: false, flag_count: 1 }],
+      }),
+    );
+    const r = spawnSync(
+      "python3",
+      [ORCH, "--slots", "1", "--passes", "1", "--minutes", "4", "--total-minutes", "30", "--min-minutes", "1", "--report", reportPath],
+      { cwd: ROOT, env, encoding: "utf8", timeout: 60_000 },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    const report = JSON.parse(readFileSync(reportPath, "utf8")) as { results: Array<Record<string, unknown>> };
+    // FRESH-1 was already completed in the prior report -> skipped, prior final preserved.
+    const fresh = report.results.find((x) => x["code"] === "FRESH-1")!;
+    expect((fresh["final"] as Record<string, unknown>)["is_completed"]).toBe(true);
+    const part = report.results.find((x) => x["code"] === "PART-1")!;
+    expect((part["final"] as Record<string, unknown>)["correct_flag_count"]).toBe(4);
+  }, 90_000);
+
+  it("preserves a prior observed final when the new run's post-run list refresh fails (final absent/None)", () => {
+    const { env, reportPath, statePath } = makeFakeSdk();
+    writeFileSync(
+      reportPath,
+      JSON.stringify({
+        mode: "v1_parallel_orchestrator",
+        started_at_utc: "2026-01-01T00:00:00Z",
+        results: [{ code: "PART-1", final: { is_completed: false, correct_flag_count: 3, flag_count: 4 }, attempts: 3 }],
+        errors: [],
+        history: { "PART-1": { attempts: 3, best_correct: 3, zero_progress_streak: 0, last_outcome: "partial" } },
+      }),
+    );
+    writeFileSync(
+      env["FAKE_ORCH_SCRIPT"]!,
+      JSON.stringify({ "PART-1": [{ correct: 3, completed: false, flag_count: 4 }] }),
+    );
+    // Make the post-run list refresh fail once (simulates a platform 409/task-finished or
+    // connection drop during finally), so the new entry records final_error and no final.
+    const st = JSON.parse(readFileSync(statePath, "utf8")) as Record<string, unknown>;
+    st["fail_list_after_start"] = true;
+    writeFileSync(statePath, JSON.stringify(st));
+    const r = spawnSync(
+      "python3",
+      [ORCH, "--slots", "1", "--passes", "1", "--minutes", "4", "--total-minutes", "30", "--min-minutes", "1", "--only", "PART-1", "--report", reportPath],
+      { cwd: ROOT, env, encoding: "utf8", timeout: 60_000 },
+    );
+    expect(r.status, r.stderr).toBe(0);
+    const report = JSON.parse(readFileSync(reportPath, "utf8")) as { results: Array<Record<string, unknown>> };
+    const part = report.results.find((x) => x["code"] === "PART-1")!;
+    expect(part["final"]).toEqual({ is_completed: false, correct_flag_count: 3, flag_count: 4 });
+    expect(part["final_from_prior"]).toBe(true);
   }, 90_000);
 });

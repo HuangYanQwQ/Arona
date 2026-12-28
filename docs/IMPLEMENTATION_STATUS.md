@@ -235,3 +235,54 @@
 
 - 真实 Tsecbench v1 端到端复测：**BLOCKED**——当前环境 `BENCHMARK_BASE_URL=MISSING`、`BENCHMARK_TOKEN=MISSING`（`LLM_MODEL=MISSING`；`LLM_API_KEY` 已 revoke）。解法：用户/平台注入临时票据 + VPN profile，按 HANDOVER §3 流程运行 `scripts/v1_eval_orchestrator.py`（仅 v1），评测后清理临时凭据并如实回填分数。
 - GitHub Actions：本地提交 `f00567f`（v1.1 改进）+ `a2e6307`（secret-scan allowlist 修复，新增合成占位 token 测试夹具）已 push 到 `origin/main`。CI run `52009477168`（`a2e6307`）4/4 jobs 全绿：TypeScript / Rust / Secret scan / Docker image（size gate + history/export secret scan）。首次 push 的 run `52009146044` 的 secret-scan job 因新跟踪的 `tests/unit/config-limits.test.ts` 占位 token 形态失败，已通过 `scripts/secret-scan.allow` 精确 allowlist 修复（与既有 `config.test.ts` 条目同形）。
+
+## 11. Tsecbench v1 第二次本地 Agent 评测（v1.1 代码，run 79897，2026-12-27）
+
+> 本轮验证 v1.1 改进（§10）在真实平台上的效果。**不含任何 flag、token、密钥或题目解法**；只记录结果与
+> 通用工程结论。结果明细（脱敏，仓库外）：`/tmp/arona-v1-orch/report-pass1-3.json`（临时；未入库）。
+
+### 11.1 评测事实
+
+| 项 | 值 |
+|---|---|
+| 平台/题集 | Tsecbench v1（set_id 4，63 题 / 74 flags / 23000 分上限，6 小时窗口） |
+| 运行 | 平台任务 `task_202612ttmg5skj0j`（run 79897）；窗口 2026-12-27 14:20 → 20:20 +08:00 |
+| Agent/模型 | Arona（`arona:local` = v1.1 代码，`sha256:12abb4d17310...`）/ `deepseek-v4.1-flash-1214`（thinking max） |
+| 资源 | 3 槽位并行容器（2.6 CPU / 5 GiB each，host network，独立 state volume，工具 UID 20001..20003） |
+| 方式 | host `scripts/v1_eval_orchestrator.py`（SDK 管 start/close；多 pass、partial 1.5×、stall 0.6×、writeoff=4） |
+| 结果 | **19300 / 23000（83.9%）**；**61 / 74 flags**；55 题满分 + 1 题部分（`b-02` 3/6，+900）+ 7 题零分 |
+
+> 说明：本次平台最终 `final_score` 页面未取得（评测结束后浏览器会话失效，SDK list 返回 409
+> `task already finished`）；19300 为按平台各题 `is_completed/correct_flag_count/total_score` 规则
+> 从最后一次成功 list（18:18，pass 3 结束）计算的分数，与上轮 20000 的计算口径一致。
+
+### 11.2 与首轮（run 78446，20000/23000，87%）对比
+
+| 项 | 首轮 v1.0 | 本轮 v1.1 | 变化 |
+|---|---|---|---|
+| 满分题 | 58 | 55 | −3 |
+| 部分得分题 | 3（b-01 2/4、b-02 2/6、b-03 2/4） | 1（b-02 3/6） | b-01 本轮满分；b-03 本轮 0/4 |
+| 零分题 | 2（c-03、f2-05） | 7（a-03、b-03、c-02、c-03、c-06、c-09、f2-05） | 见下 |
+| flags | 64/74 | 61/74 | −3 |
+| 得分 | 20000 | 19300 | −700 |
+| 运行耗时 | 6h（窗口用满，Round 5 继续重试） | 3.9h 完成 3 pass；补充轮次因宿主休眠 21h 中断 | — |
+
+### 11.3 已生效的 v1.1 改进（有平台证据）
+
+- **多 flag partial 语义 + 续做**（P0-2）：`b-01` 首轮 1/4 → pass 2 以 `partial`（21m，1.5×）+ handoff 续做拿到 **4/4 满分**；`b-02` 首轮 2/6 → pass 3 **3/6**（`INCOMPLETE_FLAGS`/`partial` 状态在日志中出现，不再提前结束）；第 2 轮初始 prompt 实测注入 `Flags already accepted: N` / `Flags remaining: M` / `PREVIOUS_HANDOFF` / `Resume instructions`。
+- **加权编排/空转止损**（P1-1）：pass 3 计划为 `b-02:partial:21m(w=1.5)` + 9 题 `stalled:8m(w=0.6)` + 53 题 `completed` 跳过；`a-13`/`a-16`/`a-05`/`c-05` 通过第 2/3 轮 handoff 续做由 0 分转满分（pass≥2 共追回 6 题）。
+- **模型错误恢复**（P0-1）：`c-03` 仍遇 Cloudflare `Attention Required!` 403 HTML（每次约 4.5 KiB 页面），新逻辑按指数退避（2s→60s）重试 8 次并记录 `model_error_recovery`；但 403 为持续拦截（非瞬时），两轮均在 10–20 回合后触发，故 0 分——与上轮相同，属模型网关侧限制，非会话恢复逻辑缺陷。
+- **提交限额缩放**：多 flag 题（b-01/b-02/b-03）提交预算自动为 `max(16, flags*4)`；日志未见限额拒绝。
+
+### 11.4 新发现 / 未达标项与根因
+
+- **首次运行 `start_challenge` 网络错误遗留 active 容器**：`a-08` 的 `start_challenge` 返回连接错误，但平台侧容器已创建（`available`），编排器未 close → 占满 3 个 active 槽位，`start_with_retry` 持续等待 `max active` 约 8 分钟（slot0 空转）。人工 `close_challenge("a-08")` 后立即恢复；pass 2 重试 `a-08` 成功。**已修复（本日）**：`start_with_retry` 对 `TSecConnectionError`/`TimeoutError`/`OSError` 与 `InvalidState(already)` 先查 `list_challenges`：若目标 `container_status` 为 `available/running` 且有地址则直接复用（不丢弃活跃容器），否则关闭孤儿容器后指数退避重试；同时 `record()` 合并旧 report 时保留更优的先前 `final`（防止中断运行写入 `final=None` 覆盖已观测结果）。新增 3 个假 SDK/假 docker 测试（`tests/scripts/v1_orch_driver.test.ts`，共 6 tests）。
+- **宿主休眠导致补充轮次中断**：18:21 启动的 `--passes 3 --total-minutes 108 --revisit-written-off` 补充轮次在首题执行中宿主休眠约 21 小时，进程冻结至窗口到期；`b-02`/`c-09`/`a-03` 报告 `final=None`（未能刷新最终 list）。不影响已得分。
+- **7 道零分题**：`b-03`(1200)、`c-02`(500)、`f2-05`(500)、`a-03`(300)、`c-06`(100)、`c-09`(100)、`c-03`(100)。其中 `c-06`/`c-09`/`a-03`/`c-02` 首轮即 0 分且 pass 2/3（stalled 8m）未突破；`b-03` 4 个 flag 首轮 0/4；`f2-05`（固件/授权码）4 轮 0/1。均需结合下轮更多时间/针对性技能与提示改进（本轮 6h 窗口内 3.9h 已跑完 3 pass，剩余 2h 因休眠未利用）。
+- **b-01/b-02/b-03 多 flag 题耗时显著**：单轮 13–21 分钟、跨多轮才逐步推进；b-02 共 3 轮从 0→2→3/6，说明“每轮多拿 1 个 flag”的续做模式有效，但需要更多轮次/预算。
+
+### 11.5 证据等级
+
+- `PLATFORM_E2E_PASS`（真实 Tsecbench v1 本地 Agent 评测，63 题，v1.1 镜像，真实模型/VPN/平台核验；结果 19300/23000，61/74 flags；结果由平台 list 状态计算，见 §11.1 说明）。
+- 评测后补充修复（编排器 start 孤儿容器复用/关闭、report 合并保留最佳 final）已本地测试通过（`npx vitest run` 32 files / 279 tests）；未重新跑真实平台。
+- `LOCAL_MOCK_PASS` / `CI PASS` / `DOCKER_BUILD_PASS` 见 §10.2；本轮未改动代码（仅评测）。

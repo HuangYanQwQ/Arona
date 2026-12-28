@@ -261,3 +261,15 @@
 11. 顺带：`tests/helpers/fake-tools.ts` 的 task_finish 正确传递 `partial`；清理残留占位代码；`.gitignore` 忽略 `__pycache__`，测试调用 python 时设 `-B`/`PYTHONDONTWRITEBYTECODE=1` 不污染工作树。
 
 > 上述修复后：`npx vitest run` → 32 files / 276 tests passed；`bash scripts/test.sh` 全 PASS；`secret-scan --include-history` 0 findings；镜像重建 + `image-check.sh` 全 PASS（见 §10.2，以重新构建后的最终数字为准）。
+
+
+---
+
+## 第二次真实评测后的补充修复（2026-12-27/28）
+
+见 `docs/IMPLEMENTATION_STATUS.md §11`。v1.1 改进在真实平台验证的要点：
+- **b-01 从 1/4 到 4/4 满分**（pass 2 partial 21m 1.5× + handoff 续做）；b-02 从 2/6 到 3/6（pass 3 partial）；pass≥2 共追回 6 题（a-08/a-13/a-16/a-05/c-05 + b-01）。
+- 第 2 轮初始 prompt 实测含 `Flags already accepted: N / Flags remaining: M` + `PREVIOUS_HANDOFF` + `Resume instructions`。
+- `c-03` 仍为模型网关持续 Cloudflare 403 HTML（每轮 8 次恢复后 failed），非恢复逻辑缺陷。
+- 编排器 `start_challenge` 连接错误遗留 active 容器导致 slot 空转 8 分钟 → 已修复：连接错误/`already` 时先查 list，available 则复用，否则关闭孤儿再重试；`record()` 合并保留更优 prior final。新增 3 个假 SDK 驱动测试（driver 共 6 tests）。
+- 本轮未改动核心 Agent 代码（仅编排器 + 文档）；本地 `npx vitest run` → 32 files / 279 tests passed。
